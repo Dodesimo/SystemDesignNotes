@@ -1,0 +1,369 @@
+- keep a copy of same data on multiple machines, connected through a network
+	- keep data close to users
+	- allow system to continue working 
+	- scale the number of machines that serve read queries
+- replication is easy if the data doesn't change over time: just copy data to every node once, you're done
+- three popular algos for replicating changes: 
+	- single-leader, multi-leader, leaderless
+- every node w/ copy of database: replica
+	- multiple replicas: how to ensure all data ends up on all replicas
+	- every write to db needs to be processed by all replicas
+		- since if you don't the replicas don't have the same data
+	- leader-based replication:
+		- one replica is the leader
+		- clients write to the DB: send request to the leader, it writes it to its local storage
+		- it then publishes the data change to the followers in a replication log/change stream
+			- every follower takes the log,  updates local copy
+		- writes are only allowed on the leader
+	- synchronous vs asynchronous replication:
+		- synchronous: the leader waits until it gets confirmation from other instances that the success was reported
+			- follower: guarantee to have up-to-date copy of data consistent w/ leader
+			- disadvantage: synchronous follower doesn't respond, write cannot be processed
+				- because we need a guarantee that every single follower got it
+			- because of this, impractical for all followers to be synchronous due to one failure taking the whole system out
+		- synchronous follower unavailable, slow, up-to-date copy on two nodes at least (leader and synchronous follower)
+			- semi-synchronous
+		- if the replication is completely asynchronous:
+			- leader fails and not recoverable, any writes not replicated to followers are lost
+			- write isn't guaranteed to be durable
+			- fully async configuration: leader can continue processing writes even if all followers have fallen behind
+	- setting up new followers:
+		- to increase read replicas, how to ensure new follower has accurate copy of leader data
+		- can't just do simple copy
+			- clients are constantly writing so data is always changing
+		- can lock the database and make it unavailable for writes, but goes against high availability
+		- solution:
+			- take consistent snapshot of leader's database at some point in time without lock
+			- copy snapshot to new follower
+			- follower connects to leader, requests all data changes since snapshot taken
+				-based off of a log sequence number, snapshot is associated with an exact position
+			- capture backlog of data changes, and since then it has caught up
+	- outages:
+		- node can go down, how do u achieve high availability
+			- local disk: each follower keeps a log of transactions that was received from leader
+			- when the follower is up, it will connect to the leader and request all data changes occurring during that time when disconnected
+		- failure:
+			- follower needs to be promoted to leader
+				- reconfigure to send writes to this new leader
+				- other followers consume data changes from this
+				- failover
+			- automatic failover:
+				- figure out the leader failed (through timeout)
+					- nodes will bounce messages back and forth
+					- node doesn't respond for time period, assumed to be dead
+				- choosing new leader:
+					- election process, leader chosen by majority of remaining replicas
+					- send requests to the new leader
+			- what could go wrong?
+				- asynchronous replication: leader hasn't received all writes for old leader before failure
+				- former leader rejoins what happens to writes?
+					- new leader received conflicting writes in the meantime
+					- discard the old leader's un-replicated writes
+				- two nodes think they are the leaders, split brain, shut down 
+				- what should be the timeout before we declare the leader as dead
+	- replication log implementation:
+		- statement-based replication:
+			- leader logs every write, sends statement log to followers
+			- every insert, update, delete forwarded to followers
+				- every follower parses/executes statement
+			- not good:
+				- any statement that's non-deterministic can result in different values
+				- statements that use auto-incrementing column or depend on existing data in DB, executed in same order as replica
+				- statements w/ side-effects result in different side-effects occurring on each replica
+			- can avoid w/ fixed return values instead of non-deterministic function calls
+		- every write is appended to a log
+			- SSTables and LSM trees: append to main storage, log segments merged and collected in the background
+			- BTree: every modification first written to write-ahead log and then modification happens
+			- can send to followers, and we build exact same data structures found as leader
+			- issues:
+				- describe the data at a very low level
+				- literally what bytes changed in what disk block
+				- replication is tied to the storage engine, DB changes format, not possible to run different versions
+				- big operational impact: 
+					- if replication protocol allows followers to have newer version than leader
+					- upgrade the followers, and then failover to make one of the upgraded nodes the new leader
+				- not possible with write-ahead log
+		- logical log replication:
+			- different log format for replication versus storage engine
+				- decouple from storage engine internals 
+				- called logical log, distinguish from storage engine's representation
+			- logical log: sequence of records describing writes to database tables at the granularity of a row
+				- inserted row: new values of columns
+				- deleted row: uniquely identify deleted row through primary key
+				- updated row: contains enough info to uniquely identify updated rows
+			- decoupled from storage engine internals, more easily kept backwards compatible
+			- easier for external applications to parse (used for change data capture)
+		- trigger based replication:
+			- more application logic: 
+				- replicate subset of the data, replicate one kind of database, conflict resolution
+			- trigger: custom application code that is executed when data change occurs
+				- trigger: logs change into separate table, read by external process
+				- allow for more application logic integrated within the process
+- problems with replication lag:
+	- handle scalability (process more requests than single machine) and latency (replicas closer to users)
+	- leader-based replication: 
+		- writes go through a single node
+		- read queries go to any replica
+		- so follows workload with small percentage of writes and a lot of reads
+		- increase capacity by adding more followers
+		- but can't do synchronous replication, since a single node failure or node outage takes the whole system out
+	- application reads from async followers:
+		- sees outdated info if follower feel behind
+		- inconsistencies in the DB: 
+			- run the same query on the leader and the follower
+			- get different results
+		- only temporary: stop writing to DB and wait a bit, followers eventually catch up and become consistent
+			- eventually consistent 
+		- eventually: we don't know how long it will take for the replica to catch up
+			- could be a fraction of the second, but system operating near capacity, lab increases to several seconds or minutes
+		- when is the sync an issue:
+			- reading own writes
+			- user submits data, views what got submitted
+			- so data is submitted and sent to leader, but read from follower
+				- but issue is if user views data shortly after write, new data probably didn't reach the replica
+				- looks like data submitted was lost
+		- need read after write consistency (read your writes)
+			- user reloads page: always see updates they submitted themselves
+		- solution:
+			- reading something user may have modified, read it from the leader
+			- so things that the user can modify should be read from the leader not the replicas
+				- user profile information is only editable by owner
+			- track the time of the last update: one minute after last update, reads are made from the leader
+				- so track the time of the last update every that is recent we read from the leader
+				- can also monitor replication lag on followers: prevent queries on followers that are a minute behind
+			- client: remembers timestamp of most recent write, replicas only serve reads if its updates reflect that timestamp
+				- timestamp: logical timestamp (log sequence number)
+				- actual system clock (need sync)\
+				- application logic: see whether the logical log sequence number is greater
+			- data centers: figure out what data center contains the leader
+	- cross-device read after write consistency:
+		- remembering timestamp of user's last update is harder (code on one device doesn't know what updates happened)
+		- replicas across different data centers, no guarantees
+	- monotonic reads:
+		- user sees things moving backwards in time
+		- user makes several reads from different replicas
+			- happens when user refreshes web page or request routed to random server
+		- first query: returns recently added comment
+		- second query: doesn't return anything b/c lagging follower hasn't picked up that write
+			- second query observes the system at an earlier point than first query
+		- how to avoid this?
+			- monotonic reads guarantees this doesn't happen
+			- lesser guarantee than strong consistency, stronger guarantee than eventual consistency
+			- do this by ensuring user always reads from the same replica through consistent hashing
+	- consistent prefix reads:
+		- concerns causality (quesiton, and then an answer)
+		- if some partitions are replicates lower than others, observer sees the answer before the question
+		- so, if a sequence of writes happen in a particular order, observers reading the writes sees them in the same order
+		- issue with partitioned sharded database
+			- if DB always applies writes in the same order, reads see consistent prefix so half updated half stale can't happen
+			- in many distributed DB, partitions operate independently so global ordering of writes can't be ensured
+		- solution: writes that are related together are written together in the same partition
+	- solutions for replication lag:
+		- if replication lags that are larger cause poor behavior, design to provide stronger guarantee (read after write)
+		- application can provide a stronger guarantee than underlying database (only read the leader for portion of time after)
+			- but that adds complexity
+		- how to avoid: transactions
+			- database provides stronger guarantees
+- multi leader replication:
+	- issue with leader base replication: one leader that all writes goes through
+	- can't connect to leader, you can't write
+	- have more than one node accept writes:
+		- each node that processes write, forwards to all the other nodes
+		- multi-leader configuration, each leader is a follower to the others
+	- when does this make sense?
+		- DB has replicas in different data centers
+		- normal leader-based replication setup, leader has to be in one of the data centers, all writes go through that data center
+		- multi-leader: have a leader in each data center
+			- so regular leader-follower replication used within each data center
+			- between data centers, each leader replicates changes to other leaders
+	- why is this better?
+		- single-leader: every write goes over internet to data center with leader
+			- adds latency to writes, what's the point of multiple data centers
+		- multi-leader:
+			- every write is processed in local data center, replicated asynchronously to other data-centers
+		- single-leader:
+			- data center w/ leader fails, failover promotes a follower in another datacenter to be leader
+			- multi-leader:
+				- each data center operates independently of the others
+				- replication catches up with failed datacenter comes back online
+		- network across data centers goes over public internet, less reliable than local network within a data center
+			- sensitive to this problem in inter-datacenter link (writes are made synchronously over this)
+			- multi-leader config w/ async replication tolerates these problems better: temporary interruption doesn't prevent writes from being processed
+	- issue:
+		- same data can be concurrently modified in two different data centers
+			- write conflicts need to be resolved
+		- also challenges with auto-incrementing keys, triggers, integrity guarantees
+	- another situation:
+		- clients w/ offline operation
+			- application needs to keep working when disconnected from internet
+			- calendar apps (see meetings, reads, create new meetings, writes, at any time)
+			- make changes when offline: sync'd with server
+		- here: multiple leaders, every device has a local database that acts as a leader
+			- asynchronous multi-leader replication process (sync between all devices)
+	- another situation:
+		- real-time collaborative editing (Google Docs)
+		- user edits doc, changes applied to local replica (doc in the web browser)
+		- asynchronously replicated to the server and any other users editing the same document
+		- for no conflicts, serialize edits (lock on the document)
+			- user edits same document, wait till the first user committed changes and lets go fo the lock
+		- but this reduces throughput, so you want to make the unit of change very small (fine-grained)
+			- multiple users to edit simultaneously, but brings challenges of multi-leader replication
+			- requires conflict resolution
+	- handling write conflicts:
+		- editing a wiki page:
+			- User 1 changes title from A to B
+			- user 2 changes from A to C at the same time
+			- so both get their changes applied ot the local leader
+			- how does this get resolved?
+		- if considering a single-leader situation:
+			- the second edit is blocked till the first write goes through
+			- its serialized
+		- in multi-leader setup, writes are successful, conflict determined later at some point
+			- asynchronously, so hard to ask user to resolve conflict
+		- you could make conflict detection synchronous (wait till write to be replicated before telling user write has been successful)
+			- but you lose multi-leader replication where each replica accepts writes independently
+			- synchronous conflict detection, just use single-leader replication (even then, there's not even conflict)
+	- solutions:
+		- avoid them by having all writes go through the same leader
+			- user can edit own data, ensure that requests are always routed to the same data center
+		- when wanting to change designated leader for a record
+			- datacenter failed, need to reroute
+			- edit made to old data center, new data center gets an edit, can't resolve the two
+- consistent state:
+	- single-leader: sequential order of writes, several updates to same field, last write determines final value
+	- multi-leader: no defined order of writes, so no idea what the final value should be
+	- replica applied writes in order it saw, database ends up in inconsistent state
+		- every replica populates writes in own way
+	- how to do convergent conflict resolution:
+		- each write gets a unique ID, we pick the write with highest ID as winner
+		- throw away other writes (last write wins)
+	- give each replica unique ID, let writes originating at higher numbered replica take precedence over writes at lower numbered replica
+	- merge values together (order alphabetically, concatenate them)
+	- note conflicts in explicit data structure, write application code resolving conflict at some other time
+	- can be resolved at write:
+		- as soon as database system detects a conflict, call the handler
+	- can also be resolved at read:
+		- conflict detected, all writes are stored
+		- next time data is read, multiple versions are returned 
+		- application prompts the user to resolve conflict, and write back to DB
+		- data structures help with resolution:
+			- conflict-free replicated data types (concurrently edited by multiple users)
+			- mergeable persistent data structures (track history explicitly through three way merge)
+			- operational transformation (concurrent editing of ordered list of items, list of characters making up a text document)
+	- types of conflicts:
+		- no overlapping bookings for the same room
+		- every room is only booked by one group of people at a time
+		- conflict occurs when two different bookings created for same room at the same time
+		- this is hard
+	- multi-leader replication topology:
+		- path along with writes are propagated from a node to another
+		- two leaders: one leader sends everything to another, and vice versa
+		- most general: all to all, leader sends every write to every other leader
+		- circular: each node only receives writes from one node, forwarding them to another node (clockwise)
+		- star topology: one designated root node forwards writes to all other nodes
+		- circular/star: write passes through several nodes, so nodes forward data changes received from other nodes 
+			- to avoid loops, use ID and in the log, every write has the IDs of all nodes it has passed through
+			- node gets a change w/ its own ID: ignored
+		- circular/star: if one node fails, interrupt flow of replication messages between other nodes
+			- can't communicate until the node is fixed
+			- this is why the topology needs to be dense so that messages can travel across different paths
+		- all to all: can have issues, some network links might be faster
+			- if insertion on leader 1, update row on leader 3
+			- leader 2: receives writes in different order, gets the update first, and then the insert
+				- error because problem of casuality
+				- can't edit first before inserting
+		- all nodes need to process insert first, and then the update
+			- can't just use the timestamp because the clocks cannot be trusted to be in sync
+			- use something called version vectors
+- leaderless replication:
+	- leader based: client sends write request to a node, database system copies it into other replicas
+		- leader determines write order, followers apply them in the same order
+	- some systems allow for any replica to accept writes from clients
+		- used by Amazon for Dynamo
+		- also used by Cassandra
+	- client directly sends writes to several replicas or done through a coordinator
+		- coordinator doesn't enforce particular ordering of writes
+	- in DB w/ three replicas, one of the replicas is unavailable
+		- leader-based config: to continue processing writes: perform a failover (if the failed replica is the leader)
+	- in a leaderless config:
+		- failover doesn't exist, client sends write to all three replicas, only two available accept the write
+		- unavailable replica misses the write
+		- but its ok that only two recieved it (successful)
+	- three writes, one of them down, two writes return an ok
+		- if you read from that node, you would get out of date data
+	- when reading from DB, send request to all nodes in parallel
+		- use version number to determine what value is newer
+	- how to deal with out of date data?
+		- read repair: host writes back to the stale replica, good for frequently read values
+		- anti-entropy process; data store has a background process that looks for differences and copies over missing data from a replica to another
+			- w/o anti-entropy, hard to ensure rare values are read by the application
+	- quorum:
+		- n replicas
+		- w nodes confirm a write
+		- query at least r nodes for each read 
+		- so w + r > n to get an up-to-date value since overlap/one node in both w and r groups
+			- these can be configured
+		- if w < N, can still process writes if node is unavailable
+		- if r < N, can still process reads if a node is unavailable
+		- n = 3, w = 2, r = 2: tolerate one unavailable node
+		- n = 5, w = 3, r = 3, tolerate two unavailable nodes
+		- smaller w or r means there are stale values that are more likely to be returned.
+		- however, edge cases with stale values getting returned.
+			- sloppy quorum: w writes end up on different nodes than the r reads, so no guaranteed overlap
+			- two writes concurrently, not clear what happens, so merge the concurrent writes and then picking one based on the timestamp, writes can be lost due to clock skew
+			- write succeeds on a few replicas, failed on others, but overall succeed on fewer than w replicas, not rolled back 
+	- monitoring staleness:
+		- DB exposes metrics for replication lag
+		- writes applied to leader and follower in the same order, each node has a position in the replication log (number of writes applied locally)
+			- so can trace how far lag is by subtracting follower's current position from leader's current position
+		- with leaderless replication, no fixed order in which writes are applied, making monitoring hard
+			- try to predict expected percentage of stale reads depending on n, w, r
+	- databases with leaderless replication: good for cases w/ high availability and low latency
+		- tolerate occasional stale reads
+	- what if the client can't reach a quorum, fewer than w or r reachable nodes
+	- key idea: in systems with more than n nodes, the client can connect to some nodes but not the nodes (the N nodes) that need to assemble a quorum for particular value
+		- trade-off: do we return errors to all requests that can't reach quorum of w or r nodes
+		- accept writes and write them to nodes that are reachable but not the N nodes
+			- different n nodes
+	- when interruption fixed, any writes node temporarily accepted is sent to the right home nodes through "hinted handoff"
+	- just a sense of durability, data is stored on w nodes somewhere
+	- no guarantee that a read of r nodes will see it till hinted handoff is completed
+	- multi-datacenter operation:
+		- n replicas spread across each data center
+		- all writes from client is sent to all replicas regardless of data center
+		- client only waits for acknowledgement from quorum of nodes within local datacenter
+		- so not affected by delays and interruptions on cross-datacenter link
+	- detecting concurrent writes:
+		- several clients can concurrently write to the same key
+		-  events can arrive in a different order at different nodes due to variable network delays, partial failures
+		- can't just overwrite the value for a key whenever write request is gained
+			- permanent inconsistency
+		- need to converge to the same value through conflict handling
+	- solutions:
+		- last write wins: every replica needs the most recent value, allow older values to be overwritten and discarded
+		- if you can unambiguously determine what write is more recent, everything converges
+			- weird because the writes are concurrent so there's no natural ordering so force an arbitrary ordering
+			- attach timestamp, pick biggest timestamp and discard writes with lower timestamp
+		- better way to use LWW to avoid data loss is to ensure key only gets written to once
+			- so all writes get UUID as a key
+	- happens before relationship and concurrency:
+		- A's insert happens before B increment: B is casually dependent on A
+		- Each client starts operation, doesn't know another client is also performing operation: no casual dependency
+		- so concurrency is when either operation doesn't know about the other
+		- need to figure out difference between concurrent operations (independent) or relationships (because relationships should tell us the later operation should overwrite earlier operation)
+		- algorithm:
+			- version number for every key, increment version number, store new version number alongside value written
+			- read a key, return all values not been overwritten and the latest version number
+			- client writes a key, include version number from previous read, merge all values gotten from prior read
+			- receive a write with a particular version number, overwrite all values with that version number or below, but keep all values with greater version number
+			- server receives write with particular version number, overwrite all values with version number or below
+				- but keep all values with a higher version number
+			- writes with version number: tell us what previous state the write is based on
+			- make a write without including version number, concurrent to all other writes
+		- merging concurrently written values
+			- several operations concurrently, clean up by merging these sibling values
+			- for deletion use tombstone markers
+			- there are data structures that do this merging automatically
+		- version vectors:
+			- with numerous replicas, each replica has version numbers for a key and values, as well as the version numbers for other version numbers from other replicas
+			- 

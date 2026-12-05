@@ -1,0 +1,99 @@
+- why do we split data base into partitions?
+- scalability:
+	- partitions placed on different nodes
+	- large dataset distributed across many nodes, query load distributed across processors
+- small queries can be independently executed
+- partition combined with replication: copies of each partition stored on multiple nodes
+	- each though each record has a single partition, stored on several different nodes
+	- so a node can be a leader for a particular partition, followers for other partitions
+- how to partition?
+	- partition by spreading data and query load evenly across nodes
+	- if partition is unfair, some partitions get more data/queries than others (skewed)
+	- if a partition gets a disproportionately high load, called a hotspot
+	- can randomly distribute, but disadvantage or not knowing which node had what data
+		- so you would query all the nodes in parallel
+	- partition by continuous range of keys to each partition, volumes of paper encyclopedia
+		- each partition contains a range of keys
+		- but partitions need to be evenly spaced so boundaries need to be chosen (either manually or through database)
+	- each partition: kept in sorted order, allow for range scans to be easy
+		- such as when the key is timestamp
+	- key range partitioning: can lead to access patterns with hot spots
+		- key is timestamp, partitions correspond to ranges of time
+	- with timestamps, create a hot partition for the current time period partition
+		- that partition is overloaded w/ writes while others are idle
+	- deal with this through some type of prefix
+		-prefix w/ the sensor name for example
+	- another partition mechanism:
+		- use a hash function to determine the partition for a given key
+		-  assign each partition a range of hashes, every key whose hash falls within partition's range stored in the partition
+		- issue w/ this: hash of the key for partitioning, lost ability to do efficient range queries
+			- keys adjacent are scattered everywhere, so sort order is lost
+			- so range queries have to be sent to all partitions
+		- situation with compound primary key where first part is used as hash to determine partition and the rest is used to sort the data in Cassandra
+			- allows for range queries using the second part of the data
+- how to relieve skewed workloads/hot spots:
+	- what is all the reads/writes are for the same key
+		- requests are routed to the same partition
+		- what if there's a celebrity user with millions of followers
+	- add a prefix to the  key and this gets sent across to a 100 different keys
+		- issue: all reads need to get the data from all 100 keys and combine it
+		- need to know what keys get this prefix added
+- partitioning and secondary indices:
+	- secondary index: way of searching all occurrences of a particular value based on a query pattern
+	- issue with secondary indices: don't map neatly to partitions
+	- partitioning secondary indices by document:
+		- every partition is separate, covers only documents in that partition
+		- write to db to add, remove, update, only deal with partition that has the document ID so its called a local index
+		- however, searches require queries to all partitions, combining results
+		- called scatter gather
+	- partitioning secondary indices by term:
+		- can't just store the global index into one node, become a bottleneck
+		- defeat the point of partitioning
+		- can be partitioned differently than the primary key index
+		- more efficient, doing scatter/gather over all partitions, client only requests to partitions containing the term it wants
+			- writes are slower and more complicated since write to a doc impacts multiple partitions of the index
+			- this means every document written to DB doesn't necessarily get reflected in the index immediately
+- rebalancing partitions:
+	- rebalancing: moving data from one node to another
+		- depends on query throughput increases, dataset size increases, machine fails and failover happens
+	- after rebalancing, load should be shared fairly between nodes in the cluster
+	- rebalancing happens: DB should continue accept reads and writes
+	- don't move more data than necessary
+	- how to not do:
+		- hash Mod N, we instead partition by hash and divide possible hashes into ranges, assigning each range to partition (partition 0 if 0 <= hash(key) < b0, b_0 <= hash(key) < b_1)
+		- issue with instead doing mod 10 and just assigning the key to that resulting partition is that when N changes, a lot of the keys get moved from a node to another
+	- solution:
+		- create more partitions than there are nodes
+		- assign several partitions to each node
+		- cluster of 10 nodes split into 1000 partitions, so 100 partitions are assigned to each node
+		- node added, new node steals few partitions from every existing node until partitions are fairly distributed
+		- number of partitions doesn't change, assignment of keys to partitions doesn't change, only thing that changes is what node
+		- key-range-partitioned DB create partitions dynamically when new nodes/partitions get created
+			- so when a partition gets too large split into two parts
+			- lots of data deleted partition shrinks below a threshold, merged with adjacent partition
+			- advantage of dynamic partitioning, number of partitions adapts to the total data volume
+			- issue: when with just one node, a single partition, no a priori information about where to draw the partition boundaries
+				- so just one node processes all writes while others sit idle
+				- to mitigate, allow initial set of partitions to be configured
+		- these rebalancing techniques are a mix of system and manual
+			- some generate suggested partition assignment automatically, but require an administrator to commit before takes effect
+			- important to have human in the loop
+				- one node is overloaded and temporarily slow to respond
+				- other nodes may conclude its dead and automatically rebalance to move load away
+					- puts additional load on other nodes, causing a cascading failure
+					- prevents operational surprises
+		- request routing:
+			- stay on top of changes, if i want to read/write to a key what IP address/port numbers do I connect to
+				- highly-available systems running config on multiple machines, how do I know what instance to connect to
+			- solutions:
+				- have a round-robin load balancer, clients can contact any nodes, if the node owns the partition of the data, handle the request itself else forward
+				- send all requests from a client to a routing tier first, which determines the node that should handle the request and forward it there
+					- routing doesn't handle any requests, only acts as the partition-aware load balancer
+			- in all cases, how does the routing decision component learn about changes made to the assignment of partitions to nodes
+				- so that it can assign to the right thing/place
+			- distributed data systems use a coordination system called ZooKeeper to track cluster metadata
+				- each node will register itself in ZooKeeper and ZooKeeper maintains the mapping of partitions to nodes
+			- routing stuff can subscribe to the info in ZooKeeper: partition changes ownership or node is added/removed, ZooKeeper notifies the routing tier to keep its information up to date
+			- to find the Ip address of the routing tier or a random node, just use DNS
+		- parallel query execution:
+			- MPP query optimizer breaks the complex query into a number of execution stages/partitions that can be ran in parallel
