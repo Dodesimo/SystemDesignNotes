@@ -1,0 +1,323 @@
+- things can go wrong in the middle of operations
+- transactions: 
+	- allow an application to group several reads/writes together in a logical unit
+	- reads/writes are as a operation: either they all succeed or they fail (abort/rollback)
+	- fails, application can safely retry
+	- error handling is simpler, no need to worry about partial failures
+- safety guarantees: application ignores certain potential error scenarios/consistency issues because the database takes care of it
+- there can be different levels of transactions
+- safety guarantees of transactions are described by ACID
+	- Atomicity, Consistency, Isolation, Durability
+- what does each part mean?
+- Atomic: something that can't be broken down into smaller parts
+	- system can only see the state before the operation or after, but not in between
+	- in the context of DB: describes what happens when client makes several writes but fault happens after a few have been processed
+		- process crashes, network interrupt, disk full, integrity constraint violated
+		- writes grouped together into atomic transaction, transaction can't be completed, transaction aborted and the database discards/undos writes
+	- this allows the application to not worry about what changes have taken effect and what haven't when something has failed
+		- atomicity: allows us to abort a transaction on error and have all writes from the transaction get discarded
+- Consistent: certain invariants of the data are always true between transactions
+	- consistency depends on application's notions of invariants, application's responsibility to define transactions correctly for preserving consistency
+	- if write bad data, database can't stop you
+	- so atomicity, isolation, durability are DB properties, consistency is an application property
+- isolation:
+	- concurrently executing transactions are isolated from each other, can't step on each other
+	- each transaction pretend that its the only transaction running on the DB
+	- so, database ensures that transactions committed, the result is the same as if they ran serially
+	- so this means we can't see a transaction's half finished changes before committed
+	- most databases don't implement serializable due to performance penalty
+- durability:
+	- durability is the promise that once a transaction committed, any data written will not be forgotten even if hardware/db crashes
+	- single-node:
+		- the data written to non-volatile storage like hard drive or SSD
+	- replicated:
+		- data is copied into some number of other nodes
+	- need to wait for data to be written to disk or replication done before a transaction is successfully committed
+	- this isn't fail-proof, there's edge cases where data is lost and when SSDs are disconnected for a while 
+- how do we know read/writes are part of the same transaction?
+	- relational DB: based on the client's TCP connection to the database server
+	- series of transactions, everything between `BEGIN TRANSACTION` and `COMMIT`
+	- the same doesn't exist for a non-relational DB, no way of grouping operations together
+- same things of atomicity/isolation is useful for single object writes:
+	- if you're uploading a doc/downloading a doc, if the network connection is interrupted after first few bytes, does DB store unparsable data
+	- power fails while DB in the middle of overwriting previous value, do we end up with old/new value spliced together
+	- client reads document while write in progress, see partially updated value?
+	- atomicity with a log-based system (roll back)
+	- isolation implemented with lock on each object
+		- can also have atomic operations like incrementation and compare-and-set 
+- do we need multi-object transactions?
+	- yes because there are situations where writes to several different objects need to be coordinated
+	- row in a table has a foreign key reference to row in another table, so multi object transactions ensures valid references
+	- a KEY place where we need multi-object transactions is when there's denormalized data
+	- database with secondary indices: every single time you change a value the indices need to be altered
+-  how do we handle errors and aborts?
+	- most databases abandon transaction entirely rather than continue
+	- some don't redo when errors happen
+	- retrying can work sometimes but other times not, 
+		- transaction succeeds, network failed on the server acknowledgment, actual transaction happens twice
+		- overload: trying again, causes a major problem
+		- transient error (like deadlock, isolation violation, temporary network interruptions and failover): worth retrying
+- weak isolation levels:
+	- two transactions don't touch same data, can run in parallel
+	- concurrency issues: 
+		- only when a transaction reads data that is concurrently getting modified by another, or when two transactions modify the same data
+	- concurrency is hard with a lot of applications and multiple things involved
+	- transaction isolation: 
+		- pretend that no concurrency is happening, result of queries running concurrently is the same as if they are serially executing
+	- serializable: database guarantees that transactions have the same effect as running serially
+		- this has a performance issue with locking overhead
+	- systems use weaker levels of isolation, protecting against some concurrency issues but not all of them
+- what are the different types of weak isolation types?
+	- read committed:
+		- when reading from the DB, only see data that's committed (no dirty reads)
+		- writing to the DB, only overwrite data committed (no dirty writes)
+	- what is a dirty read?
+		-  a transaction written some data to the DB, but not yet committed or aborted, if another transaction can see that uncommitted data, it is a dirty read
+	- read committed: must prevent dirty reads, any writes transaction has only becomes visible to others after commits
+	- why do we not want dirty reads?
+		- transaction needs to update several objects, dirty read means another transaction could see some updates but not others
+		- transaction aborts, any writes it made needs to be rolled back, so if a db allows dirty writes, another transaction could be reliant on data that was later rolled back
+	- dirty writes: two writes, but earlier write hasn't been committed yet, so later write overwrites an uncommitted value
+		- delay the second write till the first write's transaction has been committed or aborted
+	- why do we want to avoid dirty writes?
+		- if a transaction updates multiple objects, dirty writes can cause bad outcomes
+		- two people trying to buy the same car, two writes: listing on the website needs to be updated and sales invoice needs to be sent to the buyer
+			- with dirty writes, if transaction is terminated by sales invoice write, not having that committed and allowing writes to overwrite can cause interleaving and in accurate last write
+	- how is dirty write actually prevented?
+		- row-level locks, when transaction wants to modify a particular row, gather a lock for it
+		- hold that lock till transaction done or aborted
+	- how is dirty read prevented?
+		- could use the lock for reads so that a write can't happen hen reading (lock held by transaction)
+		- bad because a long running write transaction forces many read-only transactions to wait until long running write has completed
+		- instead: databases prevent dirty reads such that every object written, DB remembers both the old and new value
+			- transaction ongoing: other transactions that want reads get the old value
+			- new value committed, transactions start reading the new value
+	- non-repeatable/read skew:
+		- suppose two accounts of 500 dollars each
+		- transfer 100 dollars from one to another
+		- outgoing account has 400 dollars but the incoming account is still at 500 (didn't arrive yet)
+		- issue when doing backups or analytics:
+			- some parts of the backup could have updated version of the data
+			- other parts could have newer versions
+			- giving nonsense results
+		- how is this solved?
+		- snapshot isolation (multiversion concurrency control):
+			- each transaction reads consistent snapshot of the DB (all data committed at a particular point right before the transaction started)
+			- even if data subsequently changed, each transaction reads old data from that reference snapshot it took
+		- how is snapshot isolation implemented?
+			- write locks to prevent dirty writes, a transaction makes a write that can block progress of another (if they write to the same thing)
+			- locks aren't required for reads
+				- makes sense, since every transaction reads from an immutable "snapshot" of the database (all data committed before start of transaction)
+			- allows DB to handle long-running queries on a consistent snapshot without lock contention
+				- so readers don't block writers and writers don't block readers
+			- this is similar to preventing dirty reads:
+				- dirty reads: have old and new versions, only serve old versions till new version gets committed
+				- here, have multiple old versions of the database due to each transaction needing a "snapshot" of the database at different points of time (so multiversion)
+			- in postgres:
+				- each transaction has a unique transaction ID
+				- transaction writes to the DB, data tagged with transaction ID of writer
+				- each row in table has created by field containing id of transaction
+				- each row has a deleted by field, initially empty
+					- transaction deletes row, marked for deletion by setting the field to the id of the transaction
+					- when determined no transaction can access the deleted data, garbage collection process removes the rows for deletion and frees
+		- visibility rules used to determine snapshots
+			- start of transaction: make a list of all other transactions in progress
+				- writes made by one of those transactions are ignored even if the transaction subsequently commits
+				- writes made by aborted transactions ignored
+				- writes by transactions with later transaction id ignored
+				- all other writes visisble to application queries
+				- so things that have been fully committed before the start are visible
+			- in other words:
+				- object is visible if at the time of reader transaction, transaction had already committed
+				- object isn't marked for deletion yet or a later transaction has requested its deletion but not committed
+		- indexes and snapshot isolation:
+			- how do indices work: index points to all versions of object, index query needs to filter object versions not visible to current transaction
+			- garbage collection removes old object versions not visible to any transaction, index entires can be removed
+			- some approaches: use append-only copy on write, doesn't overwrite pages of the tree, instead creates new copy of modified page
+				- parent pages are copied and updated to point to new version of child pages
+				- pages not impacted by write aren't copied, immutable
+			- append-only B trees, every write creates new B-tree root, every root is a consistent snapshot of DB at the point in time created
+				- no filtering because every write creates a new tree root
+				- but you need a background process that compacts and does garbage collection
+		- repeatable read:
+			- what happens b/w concurrently writing transactions (lost-update problem)
+			- application reads value and writes the value back (if two do this concurrently, one is lost, second doesn't include the first modification)
+			- happens when:
+				- incrementing a counter
+				- making a local change (adding element to list)
+				- two users editing a wiki page at the same time (each user saves their changes by sending whole page to server, page overwrites existing page in the database)
+			- how do you fix this lost-update problem?
+				- atomic update operations
+					- available for relational databases and document databases 
+					- hold a lock for the object when its read and updated (no other transaction can read it)
+					- called cursor stability
+				- or force all atomic operations to be executed on a single thread
+				- explicit locking:
+					- don't use an atomic operation
+					- explicitly lock objects that will get modified
+					- if app needs to do a read/modify/write cycle, forced to wait until first read modify write cycle is done
+					- `FOR UPDATE`: database takes a lock on all rows returned by the query here
+						- easy to forget to add necessary lock somewhere in the code and introduce a race condition
+				- just let operations get executed in parallel, and if transaction manager detects lost update, transaction is aborted and we retry read/modify/write
+				- some isolation levels allow this to be done:
+					- repeatable read (PostgreSQL), serializable (serializable), snapshot isolation levels (SQL Server)
+				- others dont:
+					- MySQL InnoDB: repeatable read doesn't
+				- example of atomic instruction: compare and set:
+					- only set if the current value read is what was previously read
+			-  what happens with multiple data nodes (replicated databases):
+				- there is no single up-to-date copy of the data since replication happens asynchronously
+				- allow concurrent writes to create conflicting versions of a value and then use application code to resolve/merge 
+					- there are atomic data types that prevent loss updates across replicas
+					- value concurrently updated by different clients, Riak 2.0 dataytpes automatically merges together updates so that nothing is lost
+				- or just do last write wins
+			- write skew/phantoms:
+				- write skew: two transactions are updating two different objects (so not a dirty write or a lost update)
+					- so a generalization of lost update
+					- two transactions read the same objects, update some of those objects
+					- special case where different transactions update the same object, get a dirty write or lost update 
+				- this is hard to detect:
+					- atomic single-object operations don't help since multiple things are involved
+					- automatic detection doesn't help because its not detectable
+				- other situations:
+					- booking for a meeting room, avoid double booking
+					- multiplayer game: lock doesn't prevent two different figures from going to the same position in the board
+					- claiming a username: two users try to create accounts with the same username, can't do so with snapshot isolation (since that just guarantees that you're reading the same data and lock on the same row)
+						- have a uniqueness constraint on the username field
+					- double spending: tentative spending item in the user's account, but this could not work if concurrent insertions
+			- what is a phantom?
+				- all examples follow pattern of a select query returning rows that match some requirement
+				- depending on the result of first query, app code decides how to continue
+				- if go ahead, makes a write and commits a transaction
+				- if you now repeated the select, different result since the third row changed the result
+				- effect where write in one transaction changes result of a search query in another transaction: called a phantom
+				- issue where we are look for an absence: can't attach a lock on an empty thing
+				- materializing conflict: if there is no object to attach a lock, need to artificially introduce a lock?
+					- meeting room booking: create table of timeslots and rooms, every row in the table corresponds to particular room for time period
+					- create rows for all possibilities of combinations rooms/time periods
+					- then, lock the period you want and then insert the booking
+					- materializing conflict: phantom becomes a lock conflict on a concrete set of rows in the DB
+						- hard/error-prone to figure out how to materialize conflicts, so avoid
+						- just use serializable isolation level
+		- serializable isolation:
+			- strongest isolation level: guarantees that even through transactions run in parallel, end result is the same as if they ran serially (one at a time)
+			- database guarantees that if transaction behaves correctly individually, continue to be correct concurrently
+		- how is this done?
+		- literally do one transaction at a time, on a single thread
+		- why is this a big thing?
+			- RAM: cheap enough to keep the entire active dataset in memory, transactions execute quicker (don't have to go to disk)
+			- OLTP transactions are short and make a small number of edits/changes
+			- system that does single-threaded execution can perform better than system that supports concurrency, avoid coordination overhead of locking
+		- database queries do not prolong transactions by waiting for the user within the transaction
+			- transaction committed within the same HTTP request (transaction doesn't span multiple)
+		- however, transaction can span multiple queries with the backend
+			- this means a lot of time is spent in network communication between application and the DB
+			- disallow concurrency, throughput would be bad since the database would be just waiting for the application to issue the next query
+		- systems with single threaded serial processing don't allow interactive multi-statement transactions
+			- application must submit entire transaction code to the DB ahead of time as a stored procedure
+		- issues with stored procedures:
+			- every single DB vendor has own language and the languages look archaic
+			- code running in the DB is hard to manage: harder to debug and all
+			- database: more performance sensitive than app server, single db instance often shared by many application servers
+				- badly written stored procedure can cause more trouble since it would stall a variety of other application servers
+		- most modern stored procedures use langauges like Java or Lua (redis)
+		- applications with high write throughput, single-threaded transaction processor can be a serious bottleneck
+		- way to increase scale:
+			- partition the data so that each transaction can only read/write data within a single partition
+			- every partition can thus have a core (allows for linear scaling with the number of CPU cores)
+		- transaction across multiple partitions: DB coordinates across all the partitions touches by the transaction
+			- needs to be coordinated to be serializable across all
+			- cross partition write throughput significantly less than single-partition transaction throughput, can't be increased by adding more machines
+		- two-phase locking:
+			- lock requirements are much stronger: 
+				- several transactions can concurrently read the same object as long as nobody is writing to it
+				- as soon as anyone wants to write, exclusive access is required
+					- so if transaction A has read an object and transaction B wants to write to that object, B must wait until A commits/aborts before it continues
+					- transaction A has written object, B has to wait until A commits or aborts
+			- how is this implemented?
+				- every object has a lock: could be in shared mode or exclusive mode
+					- transaction wants to read, acquire lock in shared mode (several transactions allowed to hold lock in shared mode at the same time)
+					- transaction wants to write an object, must first acquire lock in exclusive mode, no other transaction can hold the lock at the same time
+						- transaction needs to wait
+					- transaction reads/writes object, upgrades its shared lock to an exclusive lock
+					- after transaction acquired lock, continues to hold the lock until the end of the transaction (commit or abort)
+						- which is why two phase:
+							- first phase has all the locks get acquired
+							- second phase: all the locks get released
+					- so many locks are in use, there could be deadlocks
+			- issues with this:
+				- mainly performance: throughput and response times of queries are significantly worse under two-phase locking than under weak isolation
+				- overhead of getting/releasing locks, but also due to reduced concurrency
+					- when a transaction waits on another, no limit on how long it may have to wait
+					- even if you make sure all transactions short, queue can form if several transactions want to access same object
+				- issue with deadlocks:
+					- additional performance problem, when transaction is aborted due to deadlock and retried, needs to do work all over again
+			- database with serializable isolation needs to prevent phantoms
+				- transaction searching for bookings for a certain time window, other transactions can't concurrently insert or update another booking for the same room and time range
+				- get a predicate lock: instead of belonging to a particular object, belongs to all objects that match some search condition
+					- if transaction A wants to get objects matching a condition, acquire a shared-mode predicate lock, if another transaction B has exclusive lock on any obj. matching those conditions, A must wait until B releases lock
+					- if transaction A wants to insert, update, delete, check whether old or new value matches existing predicate lock, if there is a matching predicate lock held by transaction B, A must wait until B has committed or aborted
+			- predicate locks:
+				- don't perform well: lots of locks, checking for matching locks is time consuming
+				- approximate predicate locking with index-range locking
+				- safe to simplify a predicate by expanding it to a greater range of objects
+					- predicate lock for bookings of room 123 between noon and 1PM,  approximate it by locking room 123 for all times, or even just all rooms
+					- but this has concurrency trade off
+				- indices attached to room_id and start/end times
+					- if index on room_id, can attach a shared lock to this index entry, indicating transaction has searched for bookings
+					- database uses a time-based index for finding existing bookings, can attach shared lock to a range of values in that index
+				- reduce concurrency by locking more things that necessary
+				- fall back to a shared lock on whole table if a range lock doesn't exist
+			- serializable snapshot isolation:
+				- two-phase locking is pessimistic concurrency because you have to wait to acquire a lock to make any changes
+					- mutual exclusion enforcing
+				- serial execution: pessimistic to the extreme, its like the entire transaction has a lock to the entire database
+					- compensate by maing each transaction fast so that the lock is held only for short period of time
+				- SSI: optimistic concurrency (instead of blocking, transactions happen anyway): transaction wants to commit, DB checks whether anything bad happened and if so transaction is aborted and has to be retried
+				- when is optimistic concurrency control bad?
+					- high contention: lots of things trying to access the same thing, as a lot of transactions need to abort and retry
+					- enough space capacity and contention between transactions is not too high: optimistic concurrency control techniques do better
+					- contention can be reduced with commutative atomic operations, several transactions want to concurrently increment a counter, it doesn't matter in which order we apply stuff
+			- write skew in snapshot isolation:
+				- transaction reads data, examines results, decides to take some action based on the result, but the result isn't up to date by the time the transaction commits
+				- so the database needs to detect situations where a transaction may have acted on an outdated premise and abort the transaction in that case
+				- how does DB know this?
+				- Detecting stale MVCC reads (so an uncommitted write occurred before the read)
+				- Detecting writes impacting prior reads, write occurs after the read
+			- detecting stale MVCC reads:
+				- transaction reading from consistent snapshot ignores writes made by another transaction that hadn't committed
+				- transaction 43 sees alice on call because transaction 42 modified alice's on call but is uncommitted
+					- by the time transaction 43 wants to commit, transaction 42 committed
+					- write which was ignored when reading from consistent snapshot has taken effect, transaction 43's premise is not true
+				- so the DB tracks when a transaction ignores another transaction's writes due to MVCC visibility rules
+					- transaction wants to commit, DB checks whether any of the ignored writes committed
+					- if so, abort the transaction
+				- don't abort transaction 43 immediately when stale read is detected because if its a read-only transaction no need to abort
+					- when transaction 43 makes a read, DB doesn't know that transaction needs to perform a write
+			- detecting writes impacting prior reads:
+				- another transaction modifies data after it has been read
+				- two-phase locking with index-range locks (allow DB to lock access to all rows matching some search query)
+				- similar technique, but serializable snapshot isolation doesn't block other transactions
+					- 42 and 43 search for on-call doctors during shift 1234
+					- index on shift_id, use the index entry to record the fact that the transactions read this data
+					- transaction writes to the DB, look at the indices for any other transactions that read the affected data recently
+						- similar to acquiring a write lock on the impacted key range but instead of blocking, just notify transactions that data may not be up to date
+						- notify a transaction that its prior read is outdated, but the transaction that hasn't committed yet needs to abort
+			- performance:
+				- transaction read/write granularity: if you keep track at great detail, can be very precise about what transactions to abort
+				- compared to two phase locking, big advantage is that one transaction doesn't need to block waiting for locks held by another transaction
+				- throuhgput can be maximized across multiple partitions
+				- reduce abort rate
+- in summary:
+	- dirty reads: client reads another client's writes before they commtited: use read-committed isolation level +
+	- dirty writes: client overwrites data that another client written but nto committed, prevented by all
+	- read skew: client sees different parts of DB different points of time. prevented with snapshot isolation, allow transaction to read from a consistent snapshot at one point in time
+		- implemented with MVCC
+	- lost update: two clients try to do read-modify-write cycle, one overwrites the other, snapshot isolation with atomics
+	- write skew: transaction reads, makes a decision, writes, but the premise is false, serializable (use predicate locks)
+	- phantom reads: transaction reads objects that match some search condition, client makes a write impacting the results of the search: index-range locks, snapshot isolation for straightforward
+	- serial:
+		- literally do it on a single cpu core
+		- two-phase locking: performance characteristics (lock gaining overhead, possibility of deadlocks)
+			- overhead of lock gathering, etc.
+		- serializable snapshot isolation: optimistic, if you want to commit check if it conflicts and if is abort (execution not serializable)
