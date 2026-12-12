@@ -1,0 +1,176 @@
+- working on a single computer:
+	- software shouldn't be flaky if hardware working correctly (same op gives you the same result)
+	- bad hardware: system blows up (kernel panic, BSOD)
+	- rather crash completely instead of return wrong result
+- distributed system: parts maybe working while others aren't (partial failure)
+	- may sometimes work and sometimes not
+- how to build large-scale computing systems:
+	- high-performance computing systems: computers w/ thousands of CPUs that do intensive tasks (weather forecasting, molecular dynamics.)
+	- cloud computing (multi-tenant data centers, computers/servers connected through IP networks, has elastic resource allocation and metered billing)
+	- traditional data centers lie in the middle
+- differing ways to handle faults for different systems
+	- supercomputer: checkpoints computation state to durable storage at a cadence
+		- if node fails, simply stop workload and restart from the last checkpoint
+		- partial failure is an entire failure
+	- different than internet services (distributed servers)
+		- making service unavailable to repair isn't acceptable 
+		- nodes built from commodity machines (equivalent performance at a lower cost than specialized hardware)
+		- large data center networks don't use shared memory (IP/Ethernet)
+		- bigger the system, more likely a component is broken
+		- if the system can tolerate failed nodes and keep working, very useful feature
+		- geographically distributed deployment (keep data close to users to reduce latency, CDN), communication goes over the internet (slow versus local networks)
+- unreliable networks:
+	- internet and internal networks in data centers are asynchronous packet networks
+		- node sends a message to another node, but network doesn't guarantee when it will arrive
+	- send a request and expect a response results in various possible errors
+		- request could be lost
+		- request could be waiting in a queue due to overloading network
+		- remote node could have failed
+		- remote node could have stopped responding but will respond later
+		- remote node processed request, but response lost on network
+		- remote node processed request, but response has been delayed and will be delivered later
+	- so in short: if you send a request to another node and don't get a response back, impossible to tell why
+	- keep a timeout: if no response after a while, just assume that the response isn't going to come
+	- redundant networking gear doesn't reduce faults that much because it doesn't guard against human error
+		- other issues:
+			- switch software upgrades can trigger network topology reconfiguration
+			- network interface can drop all inbound packets but send outbound packets successfully (network link in one direction doesn't guarantee working in opposite direction)
+- detecting faults
+	- systems need to know how to detect faulty nodes
+		- load balancer can't send requests to a dead node
+		- distributed database with single-leader replication
+			- leader fails, promote a follower to be the new leader
+	- hard to tell whether a node is working or not
+		- if you can reach the machine but no process is listening on the destination port, OS will close connection or refuse TCP connection w/ RST or FIN packet
+			- but if node crashed while it was handling request, no way of knowing how much data was actually processed
+		- node process crashed but node's OS is running, script can notify other nodes about crash so another node can take over
+		- query the network switches of the data center to detect link failures at a hardware level
+			- ruled out if connecting through internet or no access to the actual switches (shared datacenter)
+		- router sure that IP address is unreachable, reply with ICMP Destination Unreachable Packet
+		- ultimately need some type of response from the application 
+- timeouts and unbounded delays
+	- if timeout is the only way to detect a fault, how long should it be?
+		- long timeout: long wait until node is declared dead, users see error messages more often
+		- short timeout: detects faults faster, carries higher risk of declaring node dead incorrectly (the node just suffered a temporary traffic spike)
+		- premature detection is bad because it places unnecessary load on other nodes, potentially causing a cascading failure
+	- no upper bound on packet timings
+	- asynchronous networks have unbounded delays (they deliver packets as quick as possible but no upper limit the packet may take)
+- network congestion and queueing:
+	- variability of packet delays on networks often caused by queueing
+		- several nodes simultaneously try to send packets to the same place, switch queues them and feeds to the destination link one at a time
+		- on a busy network link, the packet waits till it get a slot (called network congestion)
+			- if too much data such that the queue fills up, packet gets dropped so re-sent
+		- if the packet reaches destination machine, all CPU cores busy, incoming request is queued by the OS till application can handle it
+		- in virtual environments, running OS is paused while another VM uses a CPU core, VM can't consume data from the network so incoming data gets queued by the VM monitor
+		- TCP performs flow control, where node limits rate of sending to avoid overloading network links or receiving node (so this adds additional queueing at the sender before data enters network)
+		- TCP considers a packet to be lost if not acknowledged in a specific timeout (calculated through observed round-trip times), and lost packets are auto transmitted
+			- application doesn't see packet loss and retransmission but sees the resulting delay (waiting for the time out to expire)
+	- queue delays have a wide range when close to max capacity: system with spare capacity can drain queues, in a highly utilized system long queues can build up
+	- in a shared data center, network delays can be very variable if someone near you is using a lot of resources
+	- to determine timeouts, measure distribution of round-trip times over extended period of time over many machines to determine an expected variability of delays
+		- based on this, determine the trade-off between early timeouts (risking premature calling of nodes dying) or late timeouts (allow users to see errors for a longer time)
+	- rather than using constant timeouts that are configured, systems can also continually measure response times and their variability
+		- they automatically adjust timeouts based on the response time distribution
+- synchronous vs asynchronous networks:
+	- distributed systems would be easier if there was upper bound on packet delivery latency and no dropped packets
+	- can compare datacenter networks to traditional fixed-line telephone network (very reliable)
+		- voice call: requires constantly low end-to-end latency and enough bandwidth to transfer audio samples of voice
+	- make a call over telephone: a circuit gets established (which is a fixed amount of bandwidth allocated for the call guaranteed)
+		- exists till the call ends
+	- because resources are allocated, network is synchronous (no queueing), thus maximum end-to-end latency of the network is fixed (bounded delay)
+	- different than a TCP connection because TCP opportunistically uses whatever bandwidth is available (given data, transfer in shortest time possible)
+	- if data center networks and internet were circuit-switched networks, could establish a guaranteed maximum round trip time when circuit set up
+	- why are data center networks and the internet based on packet-switching?
+		- optimized for bursty traffic
+		- circuit is good for video/audio call that transmits a fairly constant number of bits per second for the duration of the call
+		- requesting web page, sending email, transferring file doesn't have a bandwidth requirement: we just want to get it done
+		- transfer a file over circuit, would have to guess a bandwidth allocation
+			- too low: transfer is super slow (leaving network capacity unused)
+			- too high: circuit can't be set up (network can't allow circuit to be created if bandwidth isn't guaranteed)
+			- TCP instead dynamically adapts the rate of transfer
+		- if you used quality of service guarantees (prioritization and scheduling of packets), and admission control (rate-limiting sending), can emulate circuit-switching on packet networks
+	- essentially: variable delays are the result of dynamic resource partitioning
+		- static resource partitioning: provides us bounds on latency
+		- dynamic resource partitioning: better hardware utilization even though there might be wait times
+-  unreliable clocks:
+	- what are clocks used for?
+		- did request time out?
+		- p99 response times
+		- queries per second for a service in the last X minutes
+		- date + time for scheduling emails
+		- when does a cache entry expire
+		- what is the timestamp on this error message
+	- first three: durations, last three: point in time
+	- in distributed system: time when a message is received is later than the time when it is sent, but due to delays in the network that are variable, we don't know how much later
+	- every machine in network has their own clock that may not be perfectly in sync with each other
+		- can synchronize clocks through Network Time Protocol (NTP), allowing the computer clock to get adjusted based on group of servers
+- monotonic vs time-of-day clocks:
+	- modern computers have two types of clocks: time-of-day clock and a monotonic clock
+	- time of day clock: returns current date and time based on a calendar
+		- `clock_gettime(CLOCK_REALTIME)` on Linux
+		- returns the number of seconds since the epoch (midnight UTC on January 1, 1970) based on Gregorian calendar
+		- they are synchronized with NTP (so a timestamp on a machine is the same as another), but have various oddities
+		- for example, if the local clock too far ahead of NTP, it can be reset and appear to jump backwards to previous point in time
+		- they also ignore leap seconds and have coarse-grained resolution
+		- they are thus unsuitable for measuring elapsed time
+	- monotonic clock: good for measuring duration
+		- this is because they are always guaranteed to move forwards 
+		- difference between two values tell you how much time elapsed
+		- absolute value is useless because could be set based on some very arbitrary value
+			- can't compare monotonic clock value from two different computers because they could mean very different things
+		- server w/ multiple CPU sockets, each CPU could have a different monotonic clock not synchronized with the others
+			- OS compensates and attempts to provide a monotonic view of the clock to application threads even if scheduled across different CPUs
+		- NTP adjust frequency at which monotonic clock moves forward if the local quartz is faster/slower than the NTP server
+			- by default: NTP allows the clock rate to be sped up or slowed down by 0.05% but CANNOT cause the clock to jump forwards or backwards
+		- in distributed system, monotonic clock for measuring elapsed time is fine (doesn't assume synchronization and isn't sensitive to inaccuracies of measurement since offset based)
+- clock sync and accuracy:
+	- monotonic clocks don't need synchronization
+	- time of day clocks need to be set based on NTP or a reliable time source to be useful
+	- this has various problems:
+		- quartz clock in a computer isn't accurate: drifts based on temperatures, reduces best possible accuracy
+		- if a clock differs too much from NTP server, can refuse to synchronize or the local clock will be reset (applications observing the time can see time goes backwards or suddenly jump forwards)
+		- a node can be accidentally firewalled off of the NTP server, misconfig can be unnoticed for a while
+		- NTP synchronization isn't accurate with congested networks with variable packet delays
+		- some NTP servers are wrong or misconfigured (not that big of a problem because NTP clients are robust and will query multiple servers and ignore outliers)
+		- leap seconds can cause minutes to be 59 or 61 seconds, messing up timing assumptions in NTP systems that don't support them
+			- NTP servers must perform leap second adjustment gradually over a day (smearing)
+		- in VMs, hardware clock is virtualized, so when CPU core is shared between VMs, each VM is paused for tens of milliseconds while another VM is running
+			- this is shown as the clock jumping forwards
+		- mobile/embedded devices set their hardware clock to incorrect date/time to circumvent timing limitations 
+		- how to increase accuracy?
+			- use GPS receivers, PTP (precision time protocol) and deployment/monitoring
+- relying on synchronized clocks:
+	- issues with clocks: leap seconds, time of day clocks move back in time, time on one node can be different than time on another
+	- clocks are hard to troubleshoot: if quartz clock defective or the NTP client is misconfigured, hard to tell immediately even though the clock gradually drifts more and more away from reality
+	- need to monitor clock offsets strictly between all machines
+		- notice broken clocks before they cause too much damage
+	- cannot use time of day clocks to date writes for a multi-leader replicated database
+		- clock skew can cause incorrect ordering of events
+	- last write wins has timing issues:
+		- DB writes can disappear when node with lagging clock can't overwrite values written by a node with fast clock until clock skew between them goes away
+		- can't figure out between sequential write or concurrent writes (neither writer knew the other), have to use version vectors
+		- possible for two nodes to generate writes that have the same timestamp, so need a tiebreaker value to choose what's the latest write but that can lead to causality violations
+	- can NTP synchronization be good enough to prevent incorrect orderings?
+		- no, because NTP is reliant on network round-trip time and additional sources of errors like quartz drift
+	- how to ensure logical orderings?
+		- use a incrementing counter to relatively order events
+		- differs from regular time of day clock
+	- how accurate is a clock?
+		- clock drift from imprecise quarts can be several milliseconds even if synchronized with NTP server on the local network
+		- uncertainty is plus/minus some value and can be calculated based on the time source
+		- getting time from a server: uncertainty is based on the expected quartz drift since last sync, NTP server's uncertainty, network round-trip time all summed up
+		- getting back a time interval, the true time is within that interval, width is how confident we are
+- synchronized clocks for global snapshots:
+	- snapshot isolation: support small read-write transactions (OLTP) and large long-running read-only (OLAP)
+	- we can allow read-only transactions to see the database in a consistent state without having locks and interfering with read-write transactions
+	- a write can only see all previously committed writes
+		- so if a write happened later than the snapshot, write is invisible
+	- how do we order writes?
+	- done so with a monotonically increasing counter
+	- hard to generate with multiple machines
+	- can we use timestamps?
+		- if coordinated well enough
+	- Spanner implements this with clock's confidence interval if two intervals don't overlap, we know for sure one happened before the other
+		- if earliest of one is less than latest for another
+	- to ensure that transaction reflects causality, wait till the confidence interval elapsed before doing a read-write transaction
+		- this ensures that all transactions read data at a later time such that confidence intervals don't overlap
