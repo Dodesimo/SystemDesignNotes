@@ -174,3 +174,126 @@
 		- if earliest of one is less than latest for another
 	- to ensure that transaction reflects causality, wait till the confidence interval elapsed before doing a read-write transaction
 		- this ensures that all transactions read data at a later time such that confidence intervals don't overlap
+- process pauses:
+	- in single leader db, how does the node know its still the leader?
+		- the leader gets a lease from the other nodes
+		- only one node holds the lease at any time (so there's only one leader)
+		- to remain leader, node renews lease before it expires
+		- so if the node fails, it stops renewing the lease so another node takes over
+	- code snippet:
+		- ```java
+		  while (true) {
+			  request = getIncomingRequest();
+			  if (lease.expiryTimeMillis - System.currentTimeMillis() < 10000) {
+				  lease = lease.renew();
+			  }
+			  if (lease.isValid()) {
+				  process(request)
+			  }
+ 		  }
+		  ```
+		- why is this bad?
+			- the expiry time on the lease is set on a different machine and getting compared to local system clock (clocks out of sync, major issue)
+			- code assumes that ten seconds remain between lease check and request process
+				- what if the thread stops right before the `lease.isValid()` for 15 seconds
+				- by then, another node took over the lease but nothing tells the thread it was paused so it will act as if its the leader
+	- when would the thread be paused for super long?
+		- garbage collector based languages need to stop all the running threads
+			- stops can last for several minutes
+		- virtual environments: virtual machine can be suspended (pause all execution of processes and save the contents of memory to disk) and resumed (restore memory contents and continue execution)
+			- pause can happen at any time in process execution for arbitrary amount of time
+		- can literally just close the laptop
+		- OS context switches to another thread or when hypervisor switches to different VM, the current running thread can be paused at any point in the code
+			- steal time: CPU time spend in other VMs
+			- machine has heavy load, takes some time before the paused thread runs again
+		- application does synchronous disk access, thread can be paused for the disk I/O to complete
+			- disk access can happen implicitly (Java classloader lazily loads class files when they are first used)
+		- in OS with paging, memory access can cause a page fault requiring page from disk to be loaded in
+			- thread is descheduled while this operation happens
+			- if there's too much memory pressure (too many processes running), system may thrash (spend more time servicing faults than doing actual work)
+			- paging is often disabled on server machines (kill a process if it runs out of memory than risk thrashing)
+		- unix process can be paused with SIGSTOP signal
+	- thread/process pause can be unbounded but reasons for pausing can be eliminated
+		- software in critical places need to be super responsive
+		- specified deadline by which the software can response (don't respond, failure of system), real-time systems
+	- requirements for real time operating systems:
+		- processes are scheduled with guaranteed allocation of CPU time
+		- library functions must document worst-case execution times
+		- dynamic allocation must be restricted or disallowed
+	- real time systems have lower throughput since they have to prioritize timely responses above all
+	- can adapt to garbage collection schedules:
+		- runtime warns the application to send new requests to node, wait for the node to finish processing outstanding requests, and then do the GC while no requests are in progress
+		- use the GC only for short-lived objects and restart process periodically before the accumulate enough objects to require GC
+			- shift traffic away from the. node before the restart
+- knowledge, truth, lies:
+	- distributed systems: state assumptions about behavior and design system such that assumptions are met
+	- a node can't trust its own judgement:
+		- network failures from outgoing responses: declared dead
+		- GC pause and then magically everything works: incorrectly dead
+	- system needs to have a quorum (majority of nodes need to agree on decision)
+		- majority of nodes declare another dead, must be dead
+	- system requires one of a thing:
+		- one node can be a leader for a DB partition
+		- one transaction/client can hold the lock for a particular resource to prevent concurrent writes
+		- one user can register a user
+	- tricky because a previous node that thought it was the leader and then became declared dead could still be doing privileged actions only leader can do 
+	- how to prevent this?
+		- every server lease grant also returns a fencing token (number that increases every single time lock is granted)
+		- every single time a client writes, it provides the fencing token
+			- so if a client provides an outdated fencing token to a server, rejects because the server has processed a more up to date fence token
+		- fencing token needs to be monotonically increasing
+	- resource needs to take an active role in checking tokens
+- byzantine faults:
+	- a node starts sending untrue messages to other nodes
+	- system is Byzantine fault tolerant if continues to operate even if the nodes are malfunctioning, not obeying protocol, or just doing malicious things
+	- useful in a bunch of places:
+		- aerospace: data in memory or registers get corrupted by radiation, resulting in other nodes behaving poorly
+		- system with multiple organizations, some participants may cheat/defraud, not safe to just trust each node (could be malicious)
+	- a lot of work making systems Byzantine tolerant (requires support from hardware level)
+	- Byzantine tolerant algorithms need a supermajority of more than two thirds of nodes to be functioning
+		- can't deploy the same buggy software to all nodes and be protected
+	- cannot protect against attackers because if an attacker can compromise one node, can compromise all of them
+		- use encryption, firewalls, ACLs
+- weak forms of lying:
+	- some times data is not truthful
+	- network packets can be corrupted due to hardware issues or bugs in OS, drivers, or routers
+		- use checksums
+	- public app must sanitize any inputs and limit the size of strings to prevent denial of service through large mallocs
+		- internal services protected behind a firewall may be better but good to sanity check
+	- NTP clients have multiple server addresses, when synchronizing, connect to all of the servers, estimate errors and ensure that a majority of servers have time range overlap
+		- disregard outliers (so misconfigured NTP server is excluded from synchronization)
+		- NTP is more robust that way
+- system model and reality:
+	- model system behaviors so that consensus algorithms can run generically on different models
+	- synchronous model: 
+		- bounded network delay, process pauses, clock error
+		- no exactly synchronized clocks, zero network delay
+		- not a realistic model since unbounded delays and pauses occur
+	- partially synchronous model:
+		- system behaves synchronously for most of the time, but will exceed ocassionally
+	- asynchronous model:
+		- algorithm not allowed to make any timing assumptions (no clock)
+	- various situations for node failures:
+		- crash-stop faults:
+			- algorithm assumes node can fail only in one way, which is crashing (so the node can stop responding at any time)
+		- crash-recovery faults: 
+			- algorithm can assume that nodes can crash at any moment but start responding again after some unknown time.
+			- nodes will have stable storage preserved across crashes but in-memory state is lost
+		- byzantine faults: 
+			- nodes will do anything such as even lie and trick other nodes
+	- real systems best modeled with partial synchronous with crash recovery faults
+- correctness of an algorithm:
+	- define certain properties/invariants of the distributed algorithm for it to be correct
+	- for fencing tokens:
+		- uniqueness (no two requests have the same value)
+		- monotonic (request A that came before request B must have a strictly smaller fencing token)
+		- availability (everyone gets a token)
+	- algorithm is correct if it always satisfies properties in all situations the system may be in
+- liveness vs safety properties:
+	- liveness: something may not hold at a particular point but always hope it is satisfied in the future
+	- safety: point at a particular point where it happened and violation can't be undone
+- safety properties should always hold
+- liveness properties can have caveats depending on node availability
+- algorithms must still deal with edge cases:
+	- what if data gets erased/corrupted on disk for a node in crash-recovery mode even though it assumes the data survives in stable storage
+- models can have edge cases and software must handle it
