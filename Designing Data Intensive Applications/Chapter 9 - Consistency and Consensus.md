@@ -1,0 +1,455 @@
+- timing issues exist in a replicated database
+	- look at two database nodes at the same time, different data on the two nodes
+	- write requests arrive on different nodes at different times
+- most replicated DB give eventual consistency
+	- stop writing to the DB and wait for some time, all read requests return the same value
+	- convergence, all replicas eventually converge to the same value
+- but this is a very weak guarantee because nothing about when the replicas will converge
+- stronger consistency models: don't come for free, systems with stronger guarantees have worse performance
+- linearizability:
+	- in an eventually consistent database, if you ask two different replicas the same question, could get different answers
+	- what if DB could give illusion there is one replica and one copy of the data
+	- linearizability/atomic consistency/strong consistency -> all refer to the same thing
+		- make system appear as if there's only one copy of the data and all operations on it are atomic
+		- multiple replicas in reality, application doesn't need to worry about them
+	- in a linearizable system, as soon as a client completes a write, all clients reading from the database need to be able to see the new value
+	- what are the characteristics:
+		- reads before the writes complete must give old values
+		- reads after the writes completes must give new values
+		- when on client's read returns the new value, every single subsequent read needs to return the new value
+		- when on client's read returns the old value, every single subsequent read needs to return the old value
+	- serializable and linearizability are different:
+		- serializable: transactions on a DB behave as if they were running serially even if they were concurrent
+		- linearizability: recent guarantee on the reads/writes of a object (also called a register)
+	- a DB can provide more serializability and linearizability, known as strict serializability
+	- serializable snapshot isolation is not linearizable since reads happen from a snapshot that disregards writes more recent than the snapshot
+	- situations where linearizability is important:
+		- system with single-leader replication needs to ensure there's only one leader, not several
+		- one way to elect is a lock: every node tries to get the lock, one that succeeds becomes leader
+- constraint/uniqueness guarantees: 
+	- prevent two people from creating a user or a file with the same name, one of them will return an error
+	- similar to getting a "lock" for a particular username/file name
+	- similar when you don't want a bank account balance that goes negative, sell more items than in stock, don't book the same seat or flight in a theater
+		- have only one single up-to-date value that all nodes agree on
+	- you can get away with linearizability if there's remediation mechanisms after the constraint gets violated
+	- can implement constraints like foreign keys or attribute constraints
+- cross-channel timing dependencies:
+	- situation: website allows users to upload photo, background process resizes photos and lower resolution for faster download 
+	- upload to web server, web server stores full-size image, message sent on message queue, image resizer service picks up, fetches, stores the image back in the file storage
+	- important that the file storage service is linearizable: 
+		- message queue could be faster than replication within storage service
+		- resizer fetches image, might see old version of image or no image (resulting in inconsistency)
+	- happens because there's two different communication channels b/w web server and the resizer service: file storage and message queue
+- how are linearizable systems implemented:
+	- simplest answer: just have a single copy of the data
+		- doesn't work because can't handle faults
+		- the one node that holds the copy fails, data is gone forever
+	- what replication mechanisms can be linearizable:
+		- single-leader replication:
+			- the leader has the primary copy of the data, followers maintain backup copies of the data on their nodes
+			- so if reads are made from the linear or from synchronously updated followers, can potentially be linearizable
+			- not every single-leader database is actually linearizable based on design/concurrency bugs
+		- consensus algorithms:
+			- linearizable because they contain measures to prevent split-brain and split replicas
+		- multi-leader replication:
+			- not linearizable since we concurrently handle writes and asynchronously propagate to other nodes
+			- can produce conflicting writes requiring resolution
+		- leaderless replication:
+			- can sometimes claim you can obtain "strong consistency" with quorum reads/writes (r + w > n)
+			- last write win conflict resolution cannot be non-linearizable: clock timestamps can't be guaranteed to be consistent with actual event ordering due to clock skew
+			- sloppy quorums also prevent linearizability
+- linearizability and quorums:
+	- strict quorum does not guarantee linearizability
+		- initial value of x is set, writer client updates x to one, sending write to all three replicas
+		- concurrently, client A reads from 2 nodes (quorum) and sees new value on one of the nodes
+		- also concurrently with the write, client B reads from another quorum that doesn't have updated values yet
+			- return s the old value
+		- violates linearizability because B's request begins after A's request completes, but B returns the old value
+		- can make Dynamo style quorum linearizable at cost of reduced performance: read repair synchronously before returning results to the application, writer needs to read the latest state of a quorum of nodes before sending its writes
+		- only linearizable read/write operations can be implemented, not a linearizable compare and set operation (needs a consensus algorithm)
+- the cost of linearizability:
+	- assume multi-datacenter replication
+		- network interruption between two data centers, clients can read data centers, but data centers can't connect to each other
+	- multi-leader database:
+		- each data center can operate normally
+		- writes are queued up, exchanged when network connectivity is restored
+	- single-leader replication:
+		- writes and linearizable reads must be sent to the leader
+		- clients connected to follower needs to be synchronous requests to the leader data center
+	- if network between data centers interrupted in single-leader setup, clients connected to the follower data centers can't contact leader
+		- can't make any writes to the DB or linearizable reads
+		- can make reads to follower but stale (so not allowed if the application requires linearizable reads/writes)
+		- so the application becomes unavailable
+- The CAP Theorem:
+	- major tradeoff:
+		- application needs linearizability, some replicas are disconnected from others due to network issues, replicas can't process requests while disconnected (unavailable)
+		- application doesn't need linearizability, can be written so that each replica can process requests independently (even if disconnected through async replication like multi-leader), application can be available but not linearizable
+	- trade off between consistency and availability because network partitions always happen
+- linearizability and network delays:
+	- very few systems are actually linearizable
+		- RAM on a multicore system 
+	- thread running on a CPU core writes to a memory address, thread on another CPU core reads the same address, not guaranteed to read the value written by the first thread 
+		- every CPU core has own memory cache and store buffer
+		- memory access goes to the cache first (which has the change), changes are asynchronously written to main memory
+		- accessing data in the cache is faster, so do that for performance
+		- several copies of the data, copies are asynchronously updated, linearizability is lost
+			- i don't know how accurate this is with snooping caches that invalidate cache entries, but we will go for it
+			- making talking about the store buffer (writes there are what get read, then flushed asynchronously)
+	- why is linearizability avoided here?
+		- having it would cause a performance penalty (fault tolerance under CAP theorem makes no sense for a single computer)
+	- it is slow because need to synchronously replicate the new written value across all replicas
+		- not possible to be faster: linearizability requires read/write request response times to be at least proportional to the amount of delay in networks
+		- networks with highly variable delays, response times of linearizable reads/writes is significantly higher
+		- weaker consistency models can be significantly faster
+- ordering guarantees:
+	- where else has ordering mattered?
+		- main purpose of leader in single-leader replication: determine order of writes in replication log
+			- if there's not a single leader, can have conflicts
+		- serializability: ensuring transactions behave as if they are executed in some sequential order
+			- literally executing transactions in serial order, or by allowing concurrent execution while avoid serialization conflicts through locks/aborting
+		- using timestamps/clocks in distributed systems to introduce order
+	- where else has causality mattered?
+		- can't have the answer to a question returned before the question
+		- some writes can "overtake" others, there's an update to a row that didn't exist
+		- concurrent writes: between A and B, three possibilities, A happened before B, B happened before A, A and B are concurrent
+			- happened before reflects causality
+		- snapshot reads: transaction reads from a consistent snapshot, consistency means that if a snapshot contains the answer, it must also contain the question being answered
+			- but you cannot see operations that happened causally after
+			- prevents read skews (seeing inconsistent snapshots of data)
+		- write skew: making a decision off of a value is causally dependent on observing who maintains that particular value
+			- serializable snapshot isolation: detects this by tracking causal dependencies between transactions
+- the causal order is not a total order:
+	- total order: allows any two elements to be compared, so can say what's greater or what's smaller
+	- partial order: in some cases one item is greater than the other, but in other cases incomparable
+		- if set A contains all items of set B plus more, you can say set A is greater than set B
+	- in linearizable system, total ordering exists
+		- system behaves as if there's one version of the data and every operation is atomic
+		- for two operations, you can always say what happened first
+	- with causality, there's a partial ordering
+		- two events are ordered if they are causally related (one definitely happened before the other)
+		- if two events happened concurrently, they are incomparable
+	- so in a linearizable data store, single timeline along which operations are totally ordered, there's no concurrent operations
+	- so a linearizable system preserves causality correctly
+		- but there are performance issues
+	- you can still be causally consistent without incurring performance hits of making system linearizable
+		- causally consistent is the strongest possible consistency model that doesn't have network delay overheads
+	- to maintain causality, need to know what operation happened before another
+		- partial order: concurrent operations can be processed in any order, but if one operation happened before another, must be processed in that order
+		- replica processes an operation, ensure all causally preceding operations have been completed
+		- if some preceding operation is missing, later operation needs to wait until operation has been processed
+	- how do we know what operations happened before another?
+		- track relationships across the entire DB
+		- do so by generalizing version vectors
+	- database: needs to know what version of the data the application read
+		- version number from read is passed back to the database on a write
+		- so the DB keeps track of which data has been read by which transaction
+- sequence number ordering:
+	- can't track all causal dependencies
+		- clients read a lot of data before writing something, not clear if the write was dependent on all of the reads or just some
+	- instead, use sequence numbers or timestamps to order events
+		- time does not need to come from a time-of-day clock (has a lot of problems like drift)
+		- could come from a logical clock: algorithm that generates sequence of numbers to identify operations
+			- an atomic counter
+	- sequence numbers/timestamps are compact and provide a total ordering
+		- every operation has a unique sequence number, can always compare two sequence numbers to determine which one is greater
+	- these sequence numbers are consistent with causality
+		- if A causally happened before B, A occurs before B in the total order (seq number A < seq number B)
+		- concurrent operations could be numbered arbitrarily
+	- in single-leader replication, log defines a total order of write operations consistent with causality
+		- leader can just increment counter for each operation and assign the counter value to each operation
+		- so every single operation is monotonically increasing
+		- then follower applies writes in the order of the log and gets to a causally consistent state
+	- non causal sequence number generators:
+		- not a single leader, how do you generate sequence numbers?
+			- can't just have a monotonically increasing internal value
+		- approaches:
+			- each node generates independent set of sequence numbers (one node even, and other node odd, reserving bits for node identifier to ensure two nodes never generate the same)
+			- attach a timestamp from a time of day clock with enough resolution (enough granularity to do comparisons with)
+				- used in the last write wins method
+			- preallocate blocks of sequence numbers (node A claims block from 1 to 1,000, node B claims block from 1001 to 2000)
+		- issue: these sequence numbers are not consistent with causality
+			- do not correctly track operations across different nodes
+			- for instance:
+				- odd, even generator: counter for even numbers may lag behind odd numbers, vice versa, so you can't compare the two to see what happened first
+				- timestamps from physical clocks can have clock skew (so an operation that happened later gets an earlier timestamp)
+				- block allocator (operation that happened earlier gets a timestamp that's from 1001 to 2000, later timestamp gets from 1001 to 2000)
+		- how to generate sequence number consistent with causality?
+			- lamport timestamps
+				- every node has a unique ID and counter of operations
+				- pair of (counter, node id)
+				- how is total ordering enforced?
+					- two timestamps, one with greater counter value is greater timestamp
+					- if the counter values are the same, node id that's greater is the greater timestamp
+				- every node and every client tracks the maximum counter value its seen so far
+					- include that maximum on every request
+				- if a node gets an incoming request with a maximum counter greater than its own, increases counter to that
+				- as long as the maximum counter value is carried along with every operation, ordering from the Lamport timestamps is consistent with causality
+					- every causal dependency results in an increased timestamp
+				- not the same as version vectors:
+					- version vectors allow for concurrency detection or casual dependency
+					- Lamport timestamps enforce total ordering
+			- lamport timestamps don't solve a bunch of problems
+				- unique username for a user account: two accounts with the same username are created, pick the one with the lower timestamp as the winner and let the one with greater timestamp fail
+					- this works for determining winner after the fact, collected all the username creation operations and compare the timestamps
+					- not enough to determine at the moment whether the request should succeed or fail (node doesn't know what other node is concurrently in process of creating account with the same username)
+					- can't just ask all the nodes (if one node fails, system would fail waiting for its response)
+				- problem: total order of operations emerge after all operations collected
+				- for uniqueness, need to know when ordering of operations is finalized
+					- operation to create a username, no other node can insert a request for that same operation before you, you can declare the operation successful
+- total order broadcast:
+	- in single-leader replication, total ordering of operations determined by choosing one node as the leader and sequencing all operations on a single CPU core on the leader
+		- how do you scale this if throughput is too much and how to handle failover
+		- how to ensure total order broadcast or atomic broadcast?
+	- guarantees of total order broadcast:
+		- reliable delivery: messages aren't lost, if message is delivered to a node, delivered to all
+		- totally ordered delivery: messages are delivered to every node in the same order
+		- should work even if network is interrupted, but can keep retrying so messages get through when the network is eventually repaired
+	- total order broadcast is needed for database replication
+		- every message represents a write to the database, every replica processes the same writes in the same order, then replicas will remain consistent
+	- also used to implement serializable transactions:
+		- every single message represents a deterministic transaction and processed in the same order, then partitions/replicas of the database are consistent with each other
+	- order is fixed at message delivery time, node isn't allowed to retroactively insert a message once messages have been delivered
+		- makes total order broadcasting a lot stronger than timestamp ordering
+	- analogous to creating a log: delivering a message is like appending to log, all nodes must deliver the same messages in the same order
+	- can be used to implementing a lock service with fencing tokens
+		- every request to acquire lock appended as a message to the log, all messages are sequentially numbered in log order
+		- sequence number is monotonically increasing (as you add more to the log, line number increases), so its the fencing token
+	- linearizable system, there's a total order of operations, does that mean linearizability is the same thing as total order broadcast?
+		- no, because total order broadcast is asynchronous: messages get delivered in a fixed order, but no guarantee when
+		- linearizability is recency guarantee, read is guarantee to see the latest value written
+	- you can build linearizable storage on top of total order broadcast:
+		- for instance, usernames that uniquely identify user accounts
+		- every possible username, have a linearizable register with a CAS operation
+			- every register is null
+			- when a user creates a username, does a CAS on that register for the username, setting it to the user account ID if previous value was null
+			- multiple users try to concurrently grab the same username, only one of the compare and set operations succeed
+		- how is the linearizable compare and set operation done?
+			- use total order broadcast as an append-only log
+			- append a message to the log, indicating username you want to claim
+			- read the log, and wait for the message appended to be delivered back to you
+				- this allows the message to be propagated to all the replicas
+			- then check for messages claiming the username you want
+				- first message is your own message, you were successful and commit username claim (append to log)
+				- first message is from another user, abort
+		- this doesn't ensure linearizable reads (read from a store asynchronously updated from the log, could be stale)
+			- how to make it linearizable?
+				- sequence reads by adding a message to the log, reading the log, and then doing the read when the message is delivered back to you
+				- fetch position of latest log message in a linearizable fashion, query that position, wait for all entries up to that to be delivered, then do the read
+				- make your read from a replica that's synchronously updated on writes
+	- implementing total order broadcast using linearizable storage:
+		- have a linearizable register with an integer and atomic increment and get operation/compare and set
+			- every single message you want to send, increment the integer
+			- attach the value as the sequence number
+			- then send the message to all nodes and recipients process messages consecutively
+		- unlike Lamport timestamps, the numbers you get form a sequence with no gaps
+			- in Lamport timestamps, there's a random jump if the node is less than the other node's counter
+		-  making a linearizable integer with atomic increment and get: need to handle network connections getting interrupted and restoring value when node fails
+		- a linearizable compare and set register and total order broadcast is equal to a consensus algorithm
+- distributed transactions and consensus:
+	- consensus: get nodes to agree on something
+	- when does consensus matter?
+		- leader election: DB with single-leader replication, all nodes need to agree which node is the leader
+			- leadership position might be contested if nodes can't communicate with others
+			- might cause split-brain where two leaders accept writes and data diverges
+		- atomic commits:
+			- transactions across nodes, transaction could fail on some nodes but succeed on others
+			- all nodes need to agree on the outcome: abort/rollback or they all commit
+- atomic commit and two-phase commit:
+	- transaction atomicity: either successful commit where all transaction writes are durable or abort where transaction writes are rolled back
+		- ensures consistency in multi-object transactions and that secondary indices (which speed up lookups) maintain consistency
+	- single DB node: client asks the node to commit the transaction, DB makes the transaction's writes durable in a write-ahead log and then appends commit record to the log on disk
+		- DB crashes mid process, transaction recovered from the log
+	- so deciding moment is when disk finishes writing the commit record (because before that, you can abort)
+		- can't retract if committed
+	- but what if multiple nodes are involved?
+		- can't just send a commit request to all of the nodes and commit transaction on each one
+		- commit succeeds on some, fails on others due to constraint violation/conflicts, some network requests succeeding or not, crashes before fully-written commit record and roll back on recovery
+	- two-phase commit: ensures all nodes commit or all nodes abort atomically
+	- uses a new component that doesn't appear in single node transactions called coordinator
+		- implemented as a library in the same application process requesting the transaction
+	- normal reads/writes happen to the data on multiple database nodes from an application
+	- when application is ready to commit (make the changes/writes in its transaction permanent on disk), coordinator sends a prepare request to each of the nodes
+		- if participants say "yes", coordinator sends a commit request, commit takes place
+		- if anyone says a "no", coordinator sends an abort request, coordinator sends an abort request to all nodes
+	- how does this guarantee commit atomicity?
+		- application begins a distributed transaction, requests a transaction ID from the coordinator (globally unique)
+		- the application begins single-node transaction on each of the participants and attaches global unique transaction ID to single-node transaction
+			- all reads/writes are done in one of these single-node transactions
+			- if anything goes wrong, coordinator/participants can abort
+		- when ready to commit, coordinator sends a prepare request to all participants with the global transaction ID
+			- if any of the requests fail or timeout, coordinator sends abort request
+		- when participant receives prepare request, it ensures that it can commit the transaction in all circumstances
+			- all transaction data needs to be written to disk (regardless of crash, power failure, etc.) and valid constraints
+			- replying "yes": node promises to commit transaction without error, giving up the right to abort the transaction
+		- when coordinator receives responses to all prepares, makes the definitive decision to commit or abort the transaction (only commit if everyone said "yes")
+			- coordinator writes that decision to transaction log on disk
+			- called a commit point
+		- when coordinator's decision is written to disk, commit or abort is sent to everyone
+			- request fails/times out, coordinator must retry forever until it succeeds
+				- MUST go through
+			- participant has crashed in the meantime, transaction will be committed when recovers
+		- so the protocol has two "points of no return": 
+			- when a participant says yes, must commit later (the coordinator could still choose to abort)
+			- when the coordinator decides, decision is final
+	- coordinator failure:
+		- if prepare requests fails/times out, coordinator aborts transaction
+		- if commit/abort requests fail, coordinator retries indefinitely
+		- what happens when the coordinator crashes?
+			- if the coordinator fails before sending prepare requests, participant can abort the transaction
+			- if the coordinator fails after a prepare request and "yes," participant can't abort by itself (must wait to hear back from the coordinator about transaction status)
+				- must wait
+				- participants transaction in this state is "in doubt/uncertain"
+		- so participants must wait for the coordinator to recover, and this is why the coordinator should write decisions about commit to a transaction log on disk
+			- goes through all the logs and determines status of in-doubt transactions
+			- writes the decision, flushes to disk, and then issues a commit message
+			- transactions without a commit record are aborted
+- three-phase commit:
+	- two-phase commit is blocking because it can get stuck waiting for the coordinator
+	- three-phase commit: non-block so doesn't get stuck if node fails
+		- requires a network with bounded delay and nodes with bounded response times (not practical, so no atomicity guarantees)
+	- non-blocking atomic commits require a perfect failure detector (a sure way of telling whether node crashed or not)
+		- timeout isn't sufficient
+	- 2PC continues to be used
+- distributed transactions in practice:
+	- two-phase commit provide important safety guarantee, but cause operation problems and kill performance
+	- some implementations of distributed transactions have heavy performance penalty
+		- MySQL distributed transactions are 10 times slower than single node transactions
+		- performance cost in 2-phase commit is due to disk forcing (flushing the coordinator WAL)
+	- there are different types of distributed transactions
+		- database-internal transactions: 
+			- distributed databases that are replicated/partitioned support internal transactions among nodes of the DB
+			- do not have to be compatible with other systems so can be efficient
+		- heterogenous distributed transactions:
+			- two or more different technologies (database from different vendors or non-database systems), must ensure atomic commit
+			- a lot more challenging
+			- can allow for completely different systems to be combined (atomically committing message acknowledgement and database write in a single transaction)
+				- this is if a message can only be acknowledged as processed if the database transaction successfully committed
+				- either one fails, both get aborted, message broker can safely retry delivery
+				- only possible if all systems impacted by the transaction can use the same atomic commit protocol (if something doesn't that system could be invoked again)
+	- XA transactions:
+		- standard for implementing two-phase commit across heterogenous technologies
+		- it is a API for interfacing with a transaction coordinator
+		- application uses network driver/client library to communicate with participant databases or messaging services
+			- driver exposes callbacks through which coordinator can ask participant to prepare/commit/abort
+		- transaction coordinator: implements the XA API
+			- a library that's loaded into the same process as the application issuing transaction
+			- tracks all participants, responses, uses a log on local disk to keep track of commit/abort outcomes
+		- application process/server crashes, restart the server or the process, and library must read log to recover commit/abort outcome
+	- holding locks while in doubt?
+		- why does "being in doubt" while the coordinator dies matter if the in-doubt transaction will get cleaned up anyway
+			- problems is locking
+			- row-level exclusive locks on any rows they modify to prevent dirty writes
+			- for serializable isolation, two-phase locks on any rows that need to be read by the transaction
+		- database can't release these locks until the transaction commits/aborts
+		- in two-phase commit, transaction holds onto the locks throughout the time it is in doubt
+			- so if the coordinator process takes 20 minutes to restart, locks are held for that long
+		- while locks are held, no other transaction can write the rows or sometimes even read the rows
+			- causes large parts of application to become unavailable
+	- recovering from coordinator failure:
+		- coordinator crashes and restarts, it should recover state from the log and resolve any in doubt transactions
+		- orphaned in-doubt transactions happen still (transactions where the coordinator can't decide the outcome)
+			- transaction log is lost or corrupted
+		- locks must be held no matter what
+			- correct implementation of 2PC must preserve to avoid violating an atomicity guarantee
+		- so an administrator must manually see whether to commit/rollback transactions
+		- most XA implementations have heuristic decisions that allow a participant to unilaterally decide when to override the coordinator
+	- limitations of distributed transactions:
+		- the transaction coordinator itself is a kind of database
+			- so it needs to be treated carefully
+			- if the coordinator isn't replicated but runs on a single machine, its a single point of failure, so it should be replicated or some mechanism of being highly available
+			- many server-side applications are in a stateless mode (with state being stored in a database)
+				- advantage that application servers can be added/removed at will
+				- but if the coordinator is now part of the application server (since its typically a package), now stateful
+					- coordinator logs are required in order to recover in-doubt transactions after a crash
+				- XA (for heterogeneous transactions) cannot detect deadlocks across different systems or work with SSI (Serializable Snapshot Isolation)
+			- for database-internal distributed transactions, limitations aren't that bad but for 2PC to successfully commit a transaction all participants must respond
+				- any part of the system broken, transaction fails
+	- fault-tolerant consensus:
+		- the consensus problem formalized: one or more nodes propose a value, consensus algorithm decides which value
+		- algorithm must satisfy the following:
+			- uniform agreement: no two nodes decide differently
+			- integrity: no node decides twice
+			- validity: node decides V, V was proposed by some node
+			- termination: every node that doesn't crash eventually decides some value
+		- so everyone decides on the same outcome, once decided, can't change mind
+			- validity: enforces that the value picked on is something that's reasonable (not just null)
+		- the termination property forces a decision: algorithm can't just sit around and do nothing forever, must make progress
+			- cannot just wait for a node to come back online, won't satisfy the termination property
+		- can't just have all nodes crash: limit to the number of failures an algorithm can tolerate (majority must still be functioning)
+	- consensus algorithms and total order broadcast:
+		- best known fault-tolerant consensus algorithms are Viewstamped Replication, Paxos, Raft, Zab
+		- algorithms decide on a sequence of values, making them total order broadcast algorithms
+		- total order broadcast requires messages to be delivered once in the same order to everyone
+			- equivalent to performing several rounds of consensus, in each round, nodes propose message they would send next, decide on the next message
+		- total order broadcast: equivalent to repeated rounds of consensus, each corresponding to one message delivery
+			- agreement property of consensus, all nodes deliver the same messages in the same order
+			- integrity property, messages aren't duplicated
+			- validity property, messages aren't corrupted or made up
+			- termination property, messages aren't lost
+	- single master replication and consensus:
+		- in single leader replication, a leader's writes are applied to followers in the same order while keeping replicas up to date
+			- this is total order broadcast
+		- don't have to worry about consensus because if it is manually chosen and configured, consensus algorithm is dictatorial (only one node is allowed to accept writes, make decisions about the order of writes in the replication log)
+			- not good because someone manually has to intervene for it to make progress when the main node goes down
+		- some databases will automatically elect a new leader and perform failover (promote a new leader)
+			- how is this possible if there's no leader?
+		- all consensus protocols internally use a leader but don't guarantee its unique
+			- make a weaker guarantee, protocols define epoch number, within each epoch the leader is unique
+			- every time leader is dead, notes vote for a new leader
+			- election gets incremented epoch number
+			- epoch numbers are totally ordered and monotonically increasing
+			- conflict b/w two different leaders in two different epochs, leader with the higher epoch number wins
+			- before leader can decide anything, first checks there isn't some other leader that has a higher epoch number that could make a conflicting decision
+				- done through a quorum of nodes, for every decision leader makes, must send proposed value to other nodes and wait till majority of nodes respond in favor
+				- in favor: not aware of any other leader w/ higher epoch
+		- difference to 2 phase commit: fault tolerant consensus algorithms require votes from a majority of nodes, 2PC requires a yes from every participant
+	- limitations of consensus:
+		- many positives:
+			- bring safety properties (agreement, integrity, validity)
+			- fault-tolerant (make progress as long as a majority of nodes are working and reachable)
+			- total order broadcast (send messages to others guaranteed and in order)
+			- implement linearizable atomic operations in a fault-tolerant way
+		- but some issues:
+			- process through which nodes vote on proposals is synchronous
+			- consensus systems require a strict majority to operate (so a minimum of three nodes for one fault, minimum of five nodes for two faults)
+			- assume a fixed set of nodes during voting, so you can't add or remove nodes
+			- consensus systems rely on timeouts to detect failed nodes, which may cause a node to falsely thing the leader died due to network congestion
+			- sensitive to network issues: entire network is working correctly except one link, can bounce leadership between two nodes
+	- membership and coordination services:
+		- ZooKeeper is pretty much a database, read/write values for a key, iterate over keys
+			- why is it different than other databases?
+		- ZooKeeper holds a small amount of data in memory, replicated across all nodes through fault-tolerant total order broadcast algorithm (guaranteed to send to all other nodes in definitive order)
+			- used for database replication
+		- implements total order broadcast (thus consensus since each log row is essentially a consensus decision)
+		- also implements:
+			- linearizable atomic operations: implement a lock with atomic CAS 
+				- several nodes try to concurrently do the same operation, only one succeeds
+				- with consensus, operation guaranteed to be atomic and linearizable even w/ node failures and network interruptions
+			- total ordering:
+				- some resource protected by a lock or a lease, need a fencing token to prevent clients from conflicting with each other
+				- Zookeeper does this by total ordering all operations, and giving each operation a monotonically increasing transaction id zxid and version number cversion
+			- failure detection:
+				- clients have long-lived sessions on ZooKeeper servers and exchange heartbeats to check that the other node is alive
+				- if connection is temporarily interrupted or a node fails, session is active
+				- but if its longer than the timeout, ZooKeeper declares session to be dead
+				- any locks can be configured to be deleted after session times out
+			- event notifications:
+				- clients can read locks and values made by other clients, but can also watch them for cahnges
+				- client can find out when another client joined (based on value it writes) the cluster or failed (session times out and nodes disappear)
+	- when is zookeeper useful?
+		- determining failover, several instances of a process, one needs to be chosen as the leader
+		- rebalancing partitions (distributing data/work/loads to different nodes)
+		- ZooKeeper allows you to outsource work of coordinating nodes to an external service (instead of trying to do a majority vote over 1000 nodes, do it over 3 and have other "client" nodes rely on the results)
+			- kind of data is slow changing on ZooKeeper (not intended to store run-time state of application, which may change thousands or millions of times per second)
+		- service discovery: find out what IP address to connect to for a particular service
+			- configure services such that when they start up, they register network endpoint in service registry and can be found by other services
+			- not necessarily needed, can just use DNS
+		- if consensus system knows who the leader is, use that information to help other services discover who the leader is
+			- some consensus systems support read-only caching replicas
+			- asynchronously receive log of all decisions of the consensus algorithm
+	- membership services:
+		- determines what nodes are active and live members of a cluster
+		- can't just tell with timeouts due to network delays
+		- couple failure detection with consensus, can come to an agreement
+		- useful for the system to agree on which nodes are members if for example the leader is the lowest-numbered node amongst remaining members
+	- 
