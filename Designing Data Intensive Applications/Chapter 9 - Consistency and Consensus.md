@@ -452,4 +452,3 @@
 		- can't just tell with timeouts due to network delays
 		- couple failure detection with consensus, can come to an agreement
 		- useful for the system to agree on which nodes are members if for example the leader is the lowest-numbered node amongst remaining members
-	- 

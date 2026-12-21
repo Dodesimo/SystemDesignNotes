@@ -1,0 +1,398 @@
+- online systems:
+	- person asks a request, gets a response from database, cache, search index, web server
+	- need low-latency, so pay attention to response time
+	- availability is very important (client needs to reach the service)
+- batch processing systems (offline)
+	- takes a large amount of input data, runs a job to process it, and produces some output data
+	- they run periodically and is measured through throughput (time it takes to crunch through input dataset of a certain size)
+- stream processing systems (near-real-time systems):
+	- between online/offline, like batch processing, stream processor consumes inputs and produces outputs
+	- job operates on events shortly after they happen, so lower latency than the equivalent batch systems
+- batch processing with unix tools:
+	- web server appends line to a log file every time a request gets served
+	- to find the 5 most popular pages on the website can use the following command:
+		- ```
+		  cat /var/log/nginx/access.log | # read the log file
+		  awk '{print $7}' # split each line into white spaces, output the 7th field
+		  sort | sort the n files, files searched frequently put together
+		  uniq -c | filter out the repeated lines by checking adjacency, and output counter
+		  sort -r -n | sort by the number at the start of each line, return the results in reverse
+		  head -n 5 | output just the first five lines and discard the rest
+		  ```
+	- very efficient, can process gigabytes of log files in a matter of seconds
+	- a lot of data analysis can be done with these commands (awk, sed, grep, sort, uniq, xargs)
+- chain of commands vs custom program:
+	- do this frequency counting with a hashmap, counting how many times each url showed up
+	- and then sort the key, value (where key is the url, value is the number of times it showed up) of the hash map, and print the most frequent five
+- sorting vs in-memory aggregation:
+	- what's better? depends on number of different URLs?
+	- small to mid-sized websites, can fit all distinct URLs and a counter for them in a gig of memory
+	- working set of the job (which is the memory the job needs random access) depends on the number of unique URLs: million entries for a single URL, space required is just one URL plus counter size
+	- if working set is larger than memory, sorting is better because it makes efficient use of disks
+		- chunks of data can be stored in memory sorted, written out to disk in segments, and multiple sorted segments can be merged into larger sorted file
+	- `sort` util in Linux handles larger than memory datasets by spilling to disk and parallelizes sorting across multiple cores
+		- so you bring in as much data as you can, sort, store it in temp files, and then merge all of the temp files
+		- so chain of Unix commands can scale to large datasets without running out of memory
+		- bottleneck: the rate of which input file can be read from disk
+- the Unix philosophy:
+	- pipes: connect programs like a garden hose, screw in another segment to process data in another way
+	- the pillars:
+		- make each program do one thing well, for a new job, build a fresh thing instead of adding new features to old programs
+		- output of every program becomes the input to another (so don't clutter the output with extra information and avoid extraneous information)
+		- build software to be tried early and don't be afraid to throw away bad parts and rebuild
+		- use tools to ease developer experience and build them if necessary
+	- bash allows for each small program that is a command like `uniq` to be composed together
+		- how can these programs be joined together?
+	- all programs inputs/outputs have the same interface
+	- interface in Unix is a file descriptor (just a ordered sequence of bytes)
+		- many different things can be represented using the same interface (actual file, communication channel like a Unix socket, stdin, stdout, device driver)
+	- many Unix programs treat the sequence of bytes as ASCII text
+		- commands like awk, sort, uniq, head all treat input file as a list of records separated by new line
+	- can specify how you want a line to be split based on delimiter (`xargs` takes a bunch of arguments)
+- separation of logic and wiring:
+	- Unix tools use standard input (stdin) and standard output (stdout)
+		- stdin: comes from the keyboard, stdout goes to the screen by default
+		- but can take input from a file and redirect output to a file, pipes let you attach stdout of one process to stdin of another 
+	- can write your own programs and combine them with Linux commands (the program needs to read input from stdin, write output to stdout)
+	- limits to stdin and stdout: can't pipe program output into network connection, program directly opens file for reading/writing or starts another program as a subprocess, or opens a network connection, I/O done by the program itself
+		- can't pipe into network connection because a pipe only connects processes
+- transparency and experimentation:
+	- input files to Unix commands are immutable, so can run the commands as often as you want without damaging input files
+	- can end the pipeline at any point, pipe output into less, and look to see if it its the expected format
+	- can write output of a pipeline to a file and use that as the input to the next stage
+		- allows you to restart the later stage without rerunning the entire pipeline
+	- however, biggest limitation of Unix tools is that they only run on one machine
+- MapReduce and Distributed File Systems:
+	- MapReduce is essentially Unix tools distributed across tons of machines
+	- single MapReduce job is like a Unix process, taking one or more inputs and producing one or more outputs
+		- doesn't modify input or have side-effects other than producing output
+	- MapReduce jobs read and write files in a distributed file system instead of stdin and stdout
+	- Hadoop Distributed File System: 
+		- based on shared-nothing principle, every general purpose machine has some disks attached, HDFS creates one big file system that can use all space on the disks
+		- run a daemon process on each machine, exposing network service that allows other nodes to access files on that machine
+		- NameNode: keeps track of which file blocks are on what machine
+		- to tolerate machine/disk failures, file blocks replicated on multiple machines
+			- could be just several copies of the same machine on different machines
+			- also could be erasure coding scheme like Reed Solomon codes (split data into pieces, make extra parity pieces from them, if the actual data is gone, can rebuild from parity pieces)
+			-  its like RAID but for distributed systems (file access and replication through conventional datacenter network)
+		- shared-nothing differs to Network Attached Storage and Storage Area Network architectures
+			- in these, shared storage is provided by some centralized storage appliance with server data being pooled into there
+- MapReduce Job Execution:
+	- pattern of data processing:
+		- Read a set of input files, break it up into records.
+		- Extract a key/value for each input record.
+		- Do operations of these key value pairs
+	- Every MapReduce job has two call back functions:
+		- Map: called for each input record, extract the key/value (same key v)
+		- Reduce: collect all key-value pairs with the same key, call the reduce function with iterator over all values with same key
+		- sorting is implicit in MapReduce (the output of MAP operator is given in a sorted form)
+	- if you need a second sorting stage, do so with a second MapReduce job, using output of first job as input to the second job
+		- so the mapper prepares data into a form that's suitable for sorting
+		- reduce then processes the sorted data
+- distributed execution of MapReduce:
+	- can parallelize a computation across many machines without having to write code explicitly
+	- map/reduce: operate on one record at a time, don't need to know where input is coming from or output is going so framework can handle complexities of moving data between machines
+	- mappers and reducers are functions in a language rather than Unix tools (mapper/reducers are Java classes/JavaScript function that implement a particular interface)
+	- parallelization is based on partitioning: input to a job is a directory in the HDF, each file/file block is a separate partition that can be processed by a separate mapper task
+	- each input file is megabytes in size, scheduler runs each mapper on a machine that has a replica of the input file, but the machine needs enough RAM and CPU
+		- no need to copy the input file over network, computation is near the data
+	- application code for mapper gets copied onto machine
+		- starts the map task and reads the input file, passing a record a time to the mapper callback
+		- output of mapper: key-value pairs from a record
+	- reduce side of computation is partitioned:
+		- number of map tasks determined by number of input file blocks, number of reduce tasks configurable
+		- all key-value pairs with the same key need to go to the same reducer (consistent hashing to route)
+	- how is sorting guaranteed:
+		- cant just sort a large dataset with conventional sorting algorithm
+		- sort in stages
+			- each mapper task partitions based on reducer, each written to sorted file on local disk
+			- after a mapper has finished reading input/writing sorted, MapReduce scheduler notifies reducers 
+			- reducers download sorted key-value pairs from all mappers based on the  partition
+			- it then merges them together, preserving sort order
+			- this entire process is the shuffle
+		- reducer function: 
+			- called with a key and an iterator that incrementally scans over all records w/ the same key
+			- reducer can use arbitrary logic to process these records and generate output records of any number
+			- records written to a HDFS file on the local machine w/ replicas on other machines
+- MapReduce workflows:
+	- range of problems a single MapReduce job solves is limited due to only one round of sorting allowed
+	- common for MapReduce jobs to be chained together into workflows so that the output of one job is the input to the next
+		- could be done through directories: first job writes output to a designated directory in HDFS, second job reads the same directory as input
+	- so each command's output writes to a temporary file and next command reads from the temporary file
+	- a job's output is only valid when the job has successfully completed, so a job needs to wait for prior jobs to finish
+		- schedulers allow for managing this
+- reduce-side joins and grouping:
+	- joins needed when code has to access records on both sides of an association (foreign key, document reference, edge)
+	- when a MapReduce job is given a set of files as input, reads the content of all the files
+		- called a full table scan
+	- joins at batch processing level: resolving all instances of an occurrence of an association inside a dataset
+- join in a batch job example:
+	- left: log of events describing things logged-in users did on a website, right: database of users
+		- so its like a star schema 
+	- log of events is fact table, user database is one of the dimensions
+	- analytics task needs to correlate user activity with user profile information
+		- activity events only have user ids, not full user profile information
+		- so you need to join the events with the user profile database
+	- simplest implementation:
+		- go through all of the activity events one-by-one, and query the DB for each user ID
+		- would suffer from very poor performance
+		- processing would be limited by a round trip time to database server, local cache effectiveness dependent on data distribution, running a large number of queries in parallel could overwhelm the database
+	- to achieve good batch throughput, computation should be local to a machine as much as possible
+		- random access requests are too slow
+		- querying a remote database makes the batch job non-deterministic (data may change)
+	- better: take a copy of users database, put in the same distributed file system as the user activity events log
+		- user database in one set of files in the HDFS, user activity records in another set of files
+- sort-merge joins:
+	- map function extracts a key and value from each input record (one set of mappers go over activity events, extracting user ID as a key, activity event as a value)
+	- another set of mappers go over the user database (extracting the user ID as a key and the user's date of birth as a value)
+	- when MapReduce partitions mapper output, then sorts key-value pairs, all the activity events and the user record with same user ID becomes adjacent
+		- can also do secondary sort: sort such that record form the user database is seen first and then the activity events in timestamp order
+	- since every user id gets routed to the same partition, data of the user information (birthday) and log event get routed there
+		- secondary sort guarantees that birthday appears before the log event
+		- this is called a sort-merge join
+	- so the mappers send messages to the reducer, routed by the hash of the key
+	- MapReduce separates physical network communication aspects of computation from application logic
+- group by:
+	- done in the same way as soft-merge joins
+	- set up the mappers so the key-value pairs produced all have the desired grouping key
+	- then route based on the grouping key
+	- can also be used for sessionizing: amalgamate all the activity events for a user
+	- multiple web servers handling user requests, activity events for particular user routed based on a session cookie, user id, or grouping key
+		- so all records for the same key go to the same place 
+- handling skew:
+	- above "all records for the same key go to the same place" may not work if there's a very large amount of data for that key
+		- celebrities for example
+		- disproportionately active DB records are "linchpin objects"
+	- creates skew: one reducer processes significantly more records than the others
+		- since MapReduce job is limited by the slowest reducer, it must wait till that is complete
+	- processing skewed input files, send each record related to the linchpin object to random reducer
+		- for all other input, you need to send that to all the reduces because every single reducer processes a proportion of the large skew
+	- grouping records by a skewed key,
+		- grouping is done in two stages
+		- first MapReduce stage sends records to random reducers, resulting in an aggregation per reducer
+		- second MapReduce stage takes all the first-stage reducer aggregations and then combines them
+- map-side joins:
+	- reduce side joins can be slow: sorting, copying, merging is expensive
+	- if you can make certain assumptions, possible to speed up joins with a map-side join
+		- each mapper just reads an input file block and writes an output file
+- broadcast hash join:
+	- for a sufficiently small table, it can be loaded into a hash table
+	- then each mapper can process a partition of the larger table and then do hash map lookups and get the relevant data
+	- each mapper task for the large input loads the small input entirely into memory
+	- don't even need to store the small input into an in-memory hash table, place in a read-only index on the local disk
+		- frequently-used parts of the index are in the operating system's page cache, but doesn't require the dataset to fit in memory
+- partitioned hash joins:
+	- if inputs to map-side join are partitioned in the same way, hash join approach can be applied to each partition independently
+		- partition such that both activities and user database are partitioned based on the last decimal digit of the user ID
+			- so mapper 3 loads all the users with an ID ending in 3 into a hash table
+			- and then scans over all activity events for users whose Id ends in 3
+			- with correct partitioning, all records you might want to join is located in the same numbered partition
+	- only works if both the join's inputs have the same number of partitions and recirds get assigned to the partitions based on the same key and the same hash function
+- map-side merge join:
+	- if the input datasets are sorted based on the same key, mapper can walk each input file incrementally based on the ascending key and match records based on the same key
+		- this is what a reducer does
+	- this probably means that prior MapReduce joins brought the input datasets into partitioned/sorted form in the first place
+		- so it could have been reduced anyway
+		- but this may be needed to preserve the data
+- MapReduce workflows with map-side joins:
+	- When output of a MapReduce join is consumed by downstream jobs, map-side and reduce-side matters in terms of output structure
+	- in a reduce-side join, every single reducer gets a partition of the data sorted by the join key
+	- in a map-side join, the output is partitioned and sorted in the same way as the initial input (just the original data with everything filled in)
+- Output of batch workflows:
+	- what do MapReduce jobs return or do?
+	- OLTP vs OLAP:
+		- OLTP is for doing small record lookups by key with indices, returning to the user
+		- OLAP is for scan over a large number of records and do groupings/aggregations to generate/understand trends and changes in metrics (output is a report)
+	- MapReduce is neither
+	- Initially used by Google to build indices for their search engine
+	- what is search engine index?
+		- file where you can efficiently look up a particular key-word, find a list of all document IDs with that keyword
+		- has additional metadata (typos, ranking results, etc.)
+	- batch process is very effective of building indices: mappers partition set of documents needed, each reducer builds the index of the partition, index files get written to HDFS
+		- querying these index files is read-only, index files become immutable 
+	- if the indexed set of documents changed, can either recalculate the indices
+		- or remake the indices through writing out new segment files and doing async merge
+- key-value stores as the batch process output:
+	- search indices are just one example of the possible outputs of a batch processing workflow
+	- another is batch processing for machine learning systems like classifiers (filters, anomalies, image recognition) and rec systems (people you may know, etc)
+	- so the batch jobs return a database (can be queried by user ID to obtain suggested friends) or a database that can be queried by product ID to get a list of related products
+	- how do you output from the batch process back into the database?
+		- use the client library for the database directly in a mapper/reducer
+		- write from the batch job directly to the database server one record at a time
+	- can work, but bad idea:
+		- making a network request for every single record is super slow
+		- jobs running in parallel all writing to the same database can put load on the database
+		- would have to worry about partial successes and parts of the MapReduce output getting written to the DB while others not because the job failed
+	- rather: build a brand new database inside the batch job, and write files to the job's output directory in HDFS
+		- then upload the files into the servers that handle read-only queries
+		- building these database files is a good use of MapReduce, mapper extracting key and sorting by that key does a lot of the work needed for an index
+		- since most of the key-value stores are read only, data structures are simple (no need to worry about WAL)
+	- when loading the data in, keep serving requests from the old data files while the new data files get copied in
+	- once copying is done, server switches atomically between querying the old files to querying the new files
+- philosophy of batch process outputs:
+	- MapReduce job outputs follow the same philosophy as Unix philosophy of leaving inputs unchanged and overwriting outputs
+	- allows for good performance and easier maintenance:
+		- introduce a bug into the code and the output is wrong, can roll back to a previous version, rerun the job, output will be good again
+		- or can just keep old output in a different directory and switch back to it
+		- if a map or reduce task fails, MapReduce framework reschedules it and runs it again on the same input
+			- failure due to a bug in the code, keeps crashing and causes the job to fail after a few attempts 
+			- failure due to transient issue, fault is tolerated
+			- only works because automatic retry 
+			- same set of files can be used as inputs in various other jobs 
+- Comparing MapReduce to distributed databases
+	- databases, Hadoop, and OS all do the same things (allow for data store, process/query it)
+	- Hadoop is a distributed Unix with a HDFS filesystem and MapReduce is a Unix process implementation
+		- runs sort between Map phase and Reduce phase
+	- MapReduce and distributed file system: general-purpose operating system in arbitrary programs
+- Diversity of storage:
+	- Files in a distributed file system are just byte collections
+		- so they can be any actual data format like images, videos, etc.
+	- This means dumping data into a HDFS is now easier and you can later figure out further processing.
+	- Concept of a data lake: collect data in a raw form and allow for queries to be done on it
+	- interpreting the data now becomes a consumer problem
+		- advantage if producer/consumer are different teams that need to do different things to do the data
+	- so you use ETL processes: data is dumped into HDFS, MapReduce jobs clean it up transform into relational form, and import into a MPP data warehouse for analytics
+- Diversity of processing models:
+	- MPP databases take care of a lot of things: storage layout, query planning, scheduling, execution
+	- SQL is powerful and can be integrated into graphical tools like Tableau
+	- not all processing can be done through SQL like creating ML/recsystems, so you would need to write actual code
+		- MapReduce: gave engineers the ability to easily run their own code over the large datasets
+		- you can still write SQL query execution engine on top of HDFS and MapReduce, but you can also write other batch processes
+	- could run processing models on single cluster of machines without having to import the data into specialized systems
+	- Hadoop has both OLTP databases like HBase and MPP-style analytic databases like Impala
+- Designing for frequent faults:
+	- MPP and MapReduce are also different in handling faults and using memory and disk
+	- batch processes are less sensitive to faults than online systems because you can always rerun them
+	- node crashes during MPP run, abort the query, resubmit query, and run it again
+		- cost of retrying isn't that much 
+		- MPP databases also keep a lot of data in memory as possible through hash joins
+	- MapReduce can tolerate the failure of a map or reduce task without affecting the job as a whole by retrying work at individual task level
+	- MapReduce approach is more appropriate for larger jobs, jobs that process a lot of data and run for a while
+		- they are likely to experience at at least one failure
+		- so you can just retry at the granularity of that single task failure
+	- MapReduce is also very eager to write data to disk for fault tolerance
+	- where was MapReduce first designed for?
+		- Google's mixed-use data centers with online production services and offline batch jobs running on same machine
+		- All tasks have resource allocation in containers, every task has a priority and if higher priority tasks need more resources, lower priority tasks are terminated/preempted
+		- Architecture allows non-production computing resources to be overcommitted because the system knows it can reclaim the resources necessary
+			- allows for better use of machines and efficiency compared to systems that restrict production/non-production tasks
+		- MapReduce jobs ran at a lower priority and could get descheduled
+			- this is why it can handle reruns because inputs are immutable and results are written to disk for fault tolerance
+			- freedom to arbitrarily terminate processes allows for better resource utilization
+- Beyond MapReduce:
+	- using MapReduce directly is hard, so there are higher level APIs
+	- MapReduce job is independent from every other job: only input and output
+		- output of one job is the input of another, configure the input directory to be the same as the first job's output directory
+	- in some cases, having the outputs be widely known allows it to be input for a variety of different jobs
+	- in other cases, its just intermediate state because only one job uses it
+		- process of writing out intermediate states is called materialization
+		- you eagerly compute the result of an operation and write it out
+	- in contrast to Unix pipes, which stream output to the input incrementally through a in-memory buffer
+	- downsides:
+		- MapReduce job only starts when all preceding jobs are finished.
+		- Unix pipe processes all start at the same time and output gets consumed as soon as produced
+		- Mappers are redundant: read back the same file that was written by a reducer and then prepare it for the next stage of partitioning/sorting
+			- Many cases, mapper could just be part of the previous reducer
+- dataflow engines:
+	- solve above problems with new execution engines (Spark, Tez, Flink)
+	- they handle an entire workflow as one job instead of independent jobs
+	- model the flow of data through several processing stages as a dataflow engine
+		- call a user-defined function to process a record at a time, parallelize by partitioning inputs, copy output of function over network to be input to another
+	- these functions do not take the strict roles of alternating map/reduce but instead assemble in more flexible ways (called operators)
+		- re-partition and sort records by key (shuffle stage), allowing for sort-merge joins
+		- re-partition, but don't sort (allow for partitioned hash joins quicker since order is irrelevant)
+		- broadcast hash joins, output from one operator is sent to all others
+	- what are the advantages of this?
+		- expensive work like sorting is only done when needed
+		- avoid unnecessary map tasks b/c work done by a mapper can be incorporated into preceding reduce operator
+		- joins/data dependencies in the workflow are explicitly declared, so scheduler has an overview of what data is needed where to allow for locality optimizations
+			- place task that consumes data on same machine as task that produces it so IPC copy instead of network
+		- write the intermediate state in local disk instead of writing to HDFS and replicate across several machines
+		- operators can start executing as soon as their input is ready, no need to wait till entire preceding stage
+		- existing JVM processes can be reused
+	- so these optimizations make it faster and processing code can be ran on either execution engine
+- fault tolerance:
+	- materializing intermediate state to HDFS is that its durable, making fault tolerance easy in MapReduce
+		- you can just rerun the job and read the same input from HDFS
+	- dataflow engines avoid writing intermediate state to HDFS, so if machine fails and intermediate state is lost, recompute based on other data available (either a prior intermediary stage or the original data)
+	- so you need to keep track of how a data was calculated
+		- which input partitions, which operators applied
+		- Spark uses RDD abstraction for tracking data ancestry, Flink checkpoints operator state, allowing it to resume running an operator
+	- important to know if the operator is deterministic
+		- given input data, do operators produce the same output? 
+		- if operator is restarted and the recomputed data isn't the same as the original, hard for downstream operators to resolve contradictions b/w old and new data
+	- easy for non-determinism to creep in (hash-table iterators don't have an order, probabilistic/statistic algorithms rely on random numbers)
+	- recomputation from old data may not always be the right answer, if the intermediate data is smaller than the source data, materialize the intermediate data
+- Discussion of materialization:
+	- Pipelined execution: incrementally passing the output of operator to other operators and not waiting for input to be completely finished before processing it
+	- not possible for some operations like sorting, because entire data needs to be consumed
+		- lowest thing is the last value and all
+		- so need to accumulate state temporarily
+	- in dataflow engine, HDFS has the inputs and final outputs of a job
+	- you save yourself writing all the intermediate state to HDFS
+- graphs and iterative processing:
+	- graphs can be looked at in a batch processing context, goal is to do offline processing/analysis on an entire graph
+	- useful for recommendation engines or ranking systems
+	- can store a graph in HDFS (file with list of vertices and edges)
+	- algorithm of traversing graph is done iterative since map reduce does a single pass
+		- scheduler runs a batch process to calculate one step
+		- batch-process completes, scheduler sees if it finished 
+		- if not finished, go back to step one and run again 
+	- super inefficient, because MapReduce doesn't account for the fact the algorithm runs a bunch of times 
+- pregel processing model:
+	- optimizing batch processing graphs, use bulk synchronous parallel model of computation
+	- MapReduce, mappers conceptually "send message" to particular call of reduce function, since framework collects together all mapper outputs that have the same key
+	- in Pregel: vertex sends a message to another vertex, and messages are sent along edges in a graph
+	- each iteration, function is called for each vertex, passing it all messages that were sent 
+		- difference to MapReduce is that in Pregel model, vertex remembers state in memory from an iterate to the next
+		- so function only needs to process new incoming messages
+		- no messages are being sent in some part of the graph, no work is done
+	- similar to actor model: each vertex is an actor but the vertex state and messages between vertices are fault tolerant/durable
+		- actors have no timing guarantee
+- fault tolerance:
+	- vertices can only communicate by passing messages
+	- messages can be batched, resulting in less waiting for communication
+	- on waiting is between iterations: Pregel model guarantees that all messages for an iteration are delivered before the other, the prior iteration must completely finish
+		- all messages must be copied over the network before next one starts
+	- underlying network may drop, duplicate, arbitrarily delay messages, Pregel implementations still guarantee that messages are processed exactly once at the destination vertex
+	- fault tolerance: done by periodically checkpointing state of all vertices at end of iteration
+		- node fails and state gone, roll back graph computation to last checkpoint and restart computation
+		- algorithm is deterministic and messages are logged, possible to selectively recover on the partition that was lows
+- parallel execution:
+	- a vertex doesn't need to know what physical machine its on, just sends it to a vertex id
+	- up to the framework to partition the graph, decide which vertex runs on which machine, routing messages over the network so they end up correctly
+	- ideally, vertices should be colocated on the same machine if they communicate a lot
+		- this is hard, so just partition by hash of vertex ID
+	- graph algorithms thus have a lot of cross-machine communication overhead, and intermediate state is often bigger than the original graph
+		- you are sending messages over network
+	- so if the graph can fit in a single computer, just have a local algorithm run on it instead of distributed batch process
+		- bigger than memory but can fit on disks of single computer, use GraphChi
+		- graph too big to fit on a single machine, need a distributed mechanism
+- High-level APIs and languages
+	- MapReduce and execution engines can scale and are robust
+		- Attention is in other areas: improving programming model, improving efficiency processing, broadening set of problems
+	- use higher level languages and APIs because programming MapReduce jobs by hand is hard
+		- Spark and Flink and data flow operators have their own high level APIs
+	- follow relational-style building blocks to express computations
+		- joining datasets on a value, grouping tuples, filtering, aggregating
+		- implemented w/ various join and grouping algorithms
+- Declarative query languages:
+	- Specifying joins as relational operators allow for optimizations: framework looks at join input properties and decide which one is the best for a situation
+		- Hive, Spark, Flight all have cost-based query optimizers for this
+		- Order of joins can also be changed to reduce the amount of intermediate state
+	- Possible if joins are specified in a declarative way, application simply states what joins are required, query optimizer decides how they should best be executed
+	- Because MapReduce focuses on function callbacks, for each record or group of records, a user-defined function is called
+		- allow you to create a large amount of libraries that do things like parsing, natural language, image processing, etc.
+	- various advantages to incorporating more declarative features in other areas besides joins
+		- callback functions with simple filtering condition or selection, overhead exists for calling this function for all records
+			- callbacks reduce performance optimizations because you have specified ex actly through code what to do
+			- declarative: share the end result, query optimizer performs the work in the best way possible
+		- express filtering/mapping operations in a declarative way and the query optimizer can take advantage of columnar storage and only read required columns 
+		- can also use vectorized execution, SIMD 
+	- incorporating declarative aspects in high-level APIs and query optimizers: batch processing can be more like MPP
+- specialization for different domains:
+	- common cases where standard processing patterns keep occurring so its useful to have implementations that can be treated as Lego bricks
+	- another domain of importance is statistical/numerical algorithms for machine learning applications
+		- have reusable implementations of these for different batch processing algorithms
+	- batch processing systems and MPP databases look more and more the same with built-in functionality and high-level declarative operations
+	- 
