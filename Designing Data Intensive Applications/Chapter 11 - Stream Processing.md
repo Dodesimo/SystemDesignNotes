@@ -1,0 +1,566 @@
+- in batch processing, the input is bounded, so you know when the batch process finishes
+	- sorting operation: needs to read entire input before producing output (last key could be smallest)
+- data in reality is unbounded and arrives gradually over time
+	- users produced data yesterday and today and will do so tomorrow
+	- data is not actually ever "complete"
+	- batch processors divide data into chunks of fixed duration (processing day's worth of data at the end of every day or at the end of every hour)
+- what happens if you reduce the time slice so that you can process more frequently?
+	- process every second or just process every event
+	- that is the idea behind stream processing
+- stream: data made incrementally available over time
+	- seen in stdin, stdout, programming languages like lazy lists
+- transmitting event streams:
+	- what is the streaming equivalent of a file as an input/output of jobs
+	- input is a file, first processing step is parsing into a sequence of records
+		- stream processing context: record is known as an event
+		- small self-contained immutable object containing the details of something that happened at some point in time
+		- can be user action or a periodic measurement from a machine
+	- event is a text string, JSON, binary
+		- can store the event by appending to a file, inserting into relational table, writing into document database
+	- batch processing: file written once, read by multiple jobs
+	- streaming: event generated once by a producer (publisher/sender), then potentially processed by multiple consumers
+	- filesystem: identifies a set of related records, streaming system: related events are usually grouped into a topic/stream
+	- naive: producer writes event it generates to datastore, consumer periodically polls datastore to check for new events
+	- continual processing w/ low delays: polling is more expensive
+		- because the more often you poll, the lower the percentage of requests that return new events, and higher the overheads become
+	- instead consumers need to be notified
+		- databases don't native support this kind of notification mechanism well (there were RDB triggers, but very limited)
+		- specialized tools were developed for delivering event notifications
+- messaging systems:
+	- producer sends a message containing event, pushed to consumers
+	- mechanisms like Unix pipe/TCP connection b/w producer and consumer is a simple way of implementing messaging system
+		- but this doesn't scale because Unix pipes/TCP connect one sender with one recipient
+		- messaging system connects multiple producers to the same topic and multiple consumers to receive messages from a topic 
+	- two questions differentiate different systems:
+		- what happens when producers send more messages than consumer can handle?
+			- either drop messages, buffer in a queue, apply back pressure (block the producer from sending more messages)
+			- Unix pipes and TCP use backpressure: small fixed-size buffer, if filled up, sender is blocked
+			- if messages buffered in queue, what happens as queue grows? does the system crash if the queue no longer fits in memory?
+		- what happens if nodes crash or temporarily go offline? are messages lost?
+			- with databases, durability requires combination of writing to disk and/or replication
+			- can lose messages, can get higher throughput/lower latency on the same hardware
+		- when is message lost acceptable?
+			- depends on the application: missing data point for a sensor reading/metric getting transmitted periodically isn't important
+				- updated value will get sent in a short time later anyway
+			- but if a large number of messages are getting dropped, won't be immediately apparent metrics are incorrect
+			- counting events: more important they are delivered reliably, since every missing event causes incorrect counter
+		- batch processing systems provide strong reliability guarantees, failed tasks get retried
+			- partial output from failed tasks is automatically discarded
+			- output is the same as if no failure has occurred
+- direct messaging from producers to consumers:
+	- some systems use direct network communication between producers/consumers
+		- UDP multicast: for streams like stock market feeds, low-latency required, unreliable, application-level protocols recover lost packets
+		- Brokerless messaging libraries (ZeroMQ and nanomsg): implement publish-subscribe messaging over TCP/IP multicast
+		- StatsD and Brubeck: use unreliable UDP messaging for collecting metrics from all machines on the network and monitoring them (counter metrics correct if all messages are receieved)
+		- Consumer exposes a services on network: producer makes a direct HTTP/RPC request to push messages to the consumer
+			- how webhooks work: pattern where callback URL of a service is registered with another, and request is made to that URL when event occurs
+	- these systems need to know when message loss happens
+		- faults they tolerate are limited, even if protocols detect/retransmit packets are lost in the network
+	- consumer is offline: misses messages it sent while unreachable
+		- some protocols let producer retry failed message deliveries, but breaks down if the producer crashes
+- message brokers:
+	- send messages through a message broker, database that's optimized for handling message streams
+		- producers connect to broker and write messages
+		- consumers receive messages by reading from broker
+	- centralize data in the broker, systems can more easily tolerate clients that come and go
+		- durability is moved to the broker
+	- some message brokers only keep messages in memory, while others write them to disk so that they aren't lost when the broker crashes
+	- consequence of queuing: producer sends a message, normally only waits for the broker to confirm that it has buffered the message
+		- doesn't wait for the message to be processed by the consumer (202 accepted)
+		- decouple the two
+		- delivery to consumers will happen at some undetermined future point in time
+- message brokers compared to databases
+	- some message brokers can participate in 2 phase commit protocols (XA for heterogeneous)
+	- but there are various practical differences between brokers and databases
+		- databases hold data forever until explicitly deleted
+		- brokers will delete when its been successfully delivered
+		- since brokers delete, they assume their working set is fairly small (queues are short), if broker buffers a lot of messages because consumers are slow, each individual message takes longer to process
+		- databases have secondary indices and other ways of searching data, message brokers can allow for subscription of subset of topics
+		- querying a DB, result is based on point-in-time snapshot (so if another client writes something to the DB changing the query result, first client doesn't know its outdated)
+			- message brokers notify clients when data changes
+- multiple consumers:
+	- when multiple consumers read the messages of the same topic, two main patterns
+		- load balancing: each message is delivered to one consumer so consumers can share work of processing messages
+			- broker can assign arbitrarily what messages each consumer processes
+		- fan-out:
+			- each message delivered to all the consumers, allowing several different independent consumers to tune in to the same broadcast of messages
+			- without impacting each other
+	- can combine these patterns:
+		- two separate groups of consumers may each subscribe to a topic
+		- each group receives all messages, within each group, only node receives each message
+			- so all groups get it but only one node in each group processes
+- acknowledgements and redelivery:
+	- consumers can crash at any time, so broker could deliver message to consumer but consumer never processes it or partially before crashing
+	- to ensure that message isn't lost, brokers use acknowledgements
+		- client tells the broker when finishing processing a message
+	- connection to client closed or times out before broker receives an acknowledgement, assumes that message wasn't processed
+		- redeliver the message to another consumer
+	- combining with load balancing, redelivery behavior of sending to another node eliminates ordering
+		- consumer 1 processing message m4, consumer 2 processing message m3
+		- m3 then gets redelivered to consumer 1, consumer1 is processing in order of m4, m3, m5 (out of order)
+		- load balancing/redelivery leads to message reordering
+			- bad if causal dependencies exist between messages
+- partitioned logs:
+	- packets over network/making request to network service is a transient operation
+	- can record packet capture and logging, but not a lot of us actually do that
+	- so when message brokers durably write to disk, quickly delete
+	- databases and file system are opposite: everything that's written to a database or file must be permanently recorded
+		- until its explicitly deleted
+		- impacts how derived data is created, key feature of batch processes is that you can run them repeatedly without changing input
+			- since its immutable
+		- not the same as a message queue: since processing a message is destructive
+			- so can't run the same consumer again to get the same results
+	- add a new consumer to the messaging system, only starts getting messages from the time it was registered no prior ones
+		- compared to a file/database, when you add a new client, can read data super far back
+	- how can we have a hybrid between durable storage and low-latency notification?
+		- called log-based message brokers?
+- using logs for message storage:
+	- log is just an append only sequence of records on disk
+	- can be used to implement a message broker:
+		- producer sends a message by appending to the end of the log
+		- consumers gets messages by reading log seqeuentially
+		- consumer is at the end of the log, waits for a notification that a new message has been appended
+			- use unix `tail -f`
+	- to scale higher throughput than single disk, log can be partitioned
+		- different partitions hosted on different machines
+		- several partitions can be grouped together as a topic
+		- with each partition, broker gives every message a monotonically increasing sequence number/offset (fine because partition is append-only)
+			- messages within a partition are totally ordered
+			- no ordering guarantee across different partitions
+		- architecture used by Amazon Kinesis Streams/Kafka, log-based brokers 
+			- throughput ensured by partitioning and adding fault tolerance
+- logs compared to traditional messaging:
+	- supports fan-out messaging, several consumers can independently read the log without impact
+	- load balancing across group of consumers, broker can assign entire entire partitions to nodes in the consumer group
+		- each client then consumes all the messages in the partitions it has been assigned
+	- consumer has been assigned a log partition, reads the messages in partition sequentially in single-threaded way
+	- issues with this:
+		- number of nodes sharing the work of consuming a topic can be at most the number of log partitions
+		- if a single message is slow to process, holds up the processing of subsequent messages in that partition
+	- so if messages are expensive to process and we want to parallelize the processing on a message by message basis where ordering isn't that important
+		- use a broker without logs (get individual messages, have a client acknowledge, then delete it)
+		- this is because no need for persistence and ordering is arbitrary (send to any node)
+		- long task: would hold up its partition
+	- high message throughput and each message is fast to process and message ordering is important
+		- log-based approach works
+		- have a partition each message it sent to (topics comprise of partitions), each partition has its own consumer
+		- processes it sequentially based on append-only log
+- consumer offsets:
+	- consuming partition sequentially makes it easy for us to know what messages have been processed
+		- messages w/ offset < consumer's current offset: already processed
+		- messages w/ offset greater: not seen yet
+	- so the broker doesn't need to track the acknowledgement for every single message, just look at consumer offset periodically
+		- reduced bookkeeping overhead and possibility of batching/pipelining increases throughput
+	- offset is similar to log sequence number of single-leader database replication
+		- allows a follower to reconnect with a leader after disconnection and resume replication without skipping writes
+		- message broker: leader DB, consumer: follower DB
+	- consumer node fails, another node in the consumer group takes over
+		- could result in double processing if events processed but not recorded
+- disk space usage:
+	- only ever append to the log, run out of disk space
+	- so previous old segments are deleted or moved to archived storage
+	- so if a slow consumer can't keep up the rate of messages, falls behind so far that the consumer offset points to a deleted segment, misses messages
+		- those messages are deleted or are in archival storage
+	- log implements bounded size buffer discarding old messages (ring buffer)
+	- can alert if the consumer is super behind the head of the log, can alert and allow for catch up
+		- even if super far, only affects that partition
+- replaying old messages:
+	- for non-log message brokers (JMS/AMPQ), processing and acknowledging messages is distructive so you can't replay old messages
+		- causes the messages to be deleted on the broker
+	- log-based message broker: consuming messages is like leading from a file
+		- read-only
+	- only side effect when moving offset: consumer offset moves forward
+		- you can arbitrarily move the offset back
+		- and rewrite the output to different location to reprocess messages
+		- change application logic (consumer logic) and write to new output directory
+		- log-based messaging more than the batch processes of last chapter
+		- derived data is clearly separated from input data through repeatable transformation process
+- databases and streams:
+	- message brokers/databases: mostly different but log-based message brokers take ideas of persistence from database and apply them to messaging
+	- concepts of messaging and streams can be applied to DB
+	- event: could also include a write to a database
+		- like a replication log is a stream of database write events produced by the leader
+		- all followers apply stream of writes to their own copy of the DB, end up with an up to date copy of the same data
+	- state machine replication: relies on a stream of events
+		- every event represents a write to the database, every replica processes events in the same order, replicas all end in the same final state
+- keeping systems in sync:
+	- web apps have multiple different technologies to satisfy requirements
+		- OLTP for user requests
+		- cache to speed up common requests
+		- full-text index to handle search queries
+		- every data source is independent for each thing
+	- because the data is all the same, it needs to be sync
+		- for caches, search indices, data warehouses
+	- how is this done for a data warehouse:
+		- ETL process that takes a full copy of a database, transforms it, and bulk loads it into a data warehouse
+		- batch process
+	- if periodic full database dumps are slow, do dual writes
+		- application code explicitly writes to each of the systems when data changes
+		- so you first write to the database, update the search index, invalidate the cache entries
+	- issues with this:
+		- race condition: two clients that concurrently update an item, and then an interleaved request to the search index writes
+		- two systems are permanently inconsistent
+		- need a concurrency tracking mechanism (version vectors), cannot notice concurrent writes happening (one overwrites the other)
+		- dual writes: one of the writes may fail and the other succeeds
+			- so system becomes inconsistent
+			- either both succeed or both fail
+		- not a problem if one replicated database with a single leader, leader determines order of writes
+			- state machine replication approach works among replicas of the database
+		- situation is better if there's one leader: database and then the search index is a follower of the database
+- change data capture:
+	- many databases didn't have a documented way of getting log of changes written to it
+	- difficult to take all changes and replicate them in a different storage technology
+	- change data capture: observing all data changes written to a database and extracting them in a form replicable to other systems
+		- even better if made in a stream format
+	- capture changes in the database, and continually apply the same changes to a search index
+		- log of changes applied in the same order for the search index
+		- search index matches the data in the database
+- implementing change data capture:
+	- log consumers: derived data systems
+		- data stored in the search index and the data warehouse is just a different view onto the data of the system
+	- change data capture: mechanism for ensuring all changes made in a system is reflected in derived data systems
+	- makes one database the leader, turns the others into the followers
+		- log-based message broker is well suited for transporting change events from the source database, preserving the ordering of messages
+	- message brokers, change data capture is asynchronous, system doesn't wait till the change applied to consumers before committing
+		- operation advantage of adding slow consumer doesn't slow down system of record
+		- downside that all issues of replication lag apply
+- initial snapshot:
+	- log of all changes ever made, can reconstruct entire state of database
+	- in many cases, keeping all changes forever requires a lot of disk space
+		- replaying it takes too long, so truncate the log
+	- building a new-full text index, requires copy of the entire database
+		- not enough to apply a log of recent changes since you would miss items that weren't recently updated
+	- so instead, start with a consistent snapshot and then apply changes from that
+		- snapshot needs to be a known position/offset in the change log
+- log compaction:
+	- keep a limited amount of log history, go through the snapshot process every time you add a new derived data system
+	- log compaction is better: storage engine periodically looks for log records with the same key, throws away duplicates, keeps the most recent update for each key, compaction/merging is in the background
+	- special null value indicates a key was deleted
+		- as long as a key isn't overwritten/deleted, stays in the log forever
+		- disk space required depends on current contents of the DB
+	- CDC system: set up so that every change has a key and every update for a key replaces previous value for that key, just keep the most recent write for a particular key
+		- log keeps the most up to date/recent write for particular key
+	- whenever you want to rebuild derived data system such as a search index, can start a consumer from offset 0
+		- sequentially scan over all messages in the log
+		- log is guaranteed to contain most recent value for every key in the database
+	- so you don't have to snapshot the CDC database, just read from the compacted log
+		- allows the message broker to be used for durable storage
+- event sourcing:
+	- store all changes to the application state as a log of change events
+		- built on the basis of immutable events that are written to event log
+		- event store is append only, updates/deletes are discouraged/prohibited (events are designed to mirror things at application level)
+	- CDC: 
+		- balance changes from 100 to 70, separate tool watches DB, notes balance changed to 70 dollar
+	- event sourcing:
+		- just talks about transitions in state
+			- deposited 100
+			- subtracted 30
+			- to get actual state, just sum up transitions
+- deriving current state from the event log:
+	- event log by itself isn't useful, since users expect to see current state not transitions
+	- applications that use event sourcing need to take the of log events (representing state transitions), transform it into application state that suitable for showing to the user
+		- transition can use arbitrary logic but should be deterministic
+		- can run it again and get the same application state from the event log
+	- with change data capture, replaying event log allows for reconstruction of system state
+		- but needs to be handled differently
+		- CDC event for update: contains the entire new version so the current value is the value, can discard everything before
+		- event sourcing: events are modeled as transitions, so later events build up on previous ones
+			- can't do traditional log compaction
+	- so applications need to store snapshots of current state derived from log of events 
+		- so you don't have to reprocess the entire log
+	- performance optimization to speed up reads/recoveries from crashes
+		- you could store all raw events forever and re-process the full event log whenever required
+- commands and events:
+	- event sourcing philosophy: distinguish between events and commands
+		- request from user arrives, initially a command
+			- could fail if an integrity condition is violated
+		- when the command is validated and accepted, event becomes durable and immutable
+			- like check if a username or reserve a seat or an airplane or in a theater
+	- when the event is generated, becomes a fact
+		- even if customer later decides to cancel or change the reservation, fact remains true they had a reservation before
+	- consumer of event stream can't reject an event
+		- by the time that the consumer sees an event, is immutable part of log, seen by other consumers
+		- validation of command happens synchronously before it is an event
+- state, streams, immutability
+	- batch processing: immutable input files, so can experiment with different jobs on input files
+	- databases support updating/deleting data as well as inserting it
+		- how does immutability fit in with this
+	- mutable state is the result of events that changed value over time
+	- mutable state and append-only log don't contradict each other
+		- append-only log: represents evolution of state over time
+	- essentially an event stream is state transitions so integrating over it gives you the final state while looking at the changes in a CDC would give you an event stream
+	- store the change log durably, can make state reproducible
+	- consider log of events to be system record, any mutable state can be recreated
+- advantages of immutable events:
+	- allows for transparency if append-only immutable
+		- recovery of data is much harder if code destructively overwrites data
+		- append-only log of immutable events, super easy to see what happened and recover
+	- immutable events capture more data than current state
+		- if customer removes item from cart, even though in terms of fulfillment doesn't matter, but could be useful in terms of analytics (customer was considering to buy)
+- deriving several views from the same event log:
+	- separating mutable state from immutable event log
+		- have several different read-oriented representations from the same log of events
+	- have an explicit translation step from event log to DB: allows for application to evolve differently
+	- storing data is straightforward if you don't care about how it will be read by allowing many read reviews
+		- command query responsibility segregation (CQRS)
+	- can denormalize data in read-optimized views as translation process gives you a mechanism for keeping up to date
+- concurrency control:
+	- consumers of event log are asynchronous so possibility user writes to log, reads from log-derived view, and find that their write hasn't been reflected in the read view
+	- do the updates of the read view synchronously (transaction combines writes into an atomic unit, so you keep event log/read view in the same storage system)
+		- or do a distributed transaction across different systems
+	- deriving application state from the event log simplifies concurrency control
+	- with event sourcing, design an event so that its self-contained description of user action
+		- so user action requires only a single write in a single place
+		- appending event to the log (which can be made atomic)
+	- event log and application state are partitioned in the same way, straightforward single-threaded log consumers doesn't need concurrently control for writes
+		- only processes one event at a time
+		- log removes non-determinism of concurrency by defining serial order of events in a partition
+- immutability and deletion:
+	- immutable data structures: query snapshots of a database 
+	- storage: cheap so that keeping events forever is a viable option
+	- excision/shunning: literally rewrite history and pretend data was never written in the first place
+		- can't just update the log w/ new append
+		- need to cut that write out of the log history
+- processing streams:
+	- what do you do with a stream once you have it
+		- can write the events to a database/cache/search index
+			- keeps the database in sync with changes happening in other parts of the system (especially if stream consumer is the only client writing to the DB)
+		- push events to users by sending email alerts or push notifications or by streaming events to a real time dashboard
+		- process one or more input streams to produce one or more output streams
+			- streams go through a pipeline with multiple processing stages before eventually ending up at an output
+	- processing streams to produce derived streams done w/ operator/job
+		- stream processor takes input streams (read-only) and outputs to different location (append-only)
+	- similar to batch jobs, but major difference: stream never ends:
+		- sorting doesn't make sense with an unbounded dataset (so can't do sort-merge joins)
+		- fault-tolerance mechanisms need to change: can't just restart a stream job that's been running for a while unlike a batch job
+- uses of stream processing:
+	- fraud detection systems: need to determine usage patterns of credit card and if changed
+	- trading systems: price changes and execute trades
+	- manufacturing systems: need to monitor status of machines in factory, quickly identify problem if malfunction
+	- military and intelligence systems: track activities of potential aggressor
+- complex event processing:
+	- analyze event streams to search for certain pattern of events
+	- queries are submitted to a processing engine that consumes input streams, internally maintaining a state machine that performs the required matching
+		- when an event is found, engine emits a complex event
+		- doesn't have to be a single event, can be multiple events that match a criteria, and a complex event is returned
+	- opposite pattern of a database:
+		- database: stores data persistently, runs a query, forgets about it
+		- CEP engines: queries are stored long term, events from input streams continuously flow in 
+- stream analytics:
+	- less interested in finding specific event sequences, more focused on aggregations and statistical metrics over a large amount of events
+	- done with:
+		- measuring rate of some type of event
+		- calculating the rolling average of a value over some time period
+		- comparing current statistics to previous time intervals
+	- statistics are computed over fixed tie intervals
+		- average # of queries per second to a service over the last five minutes
+		- 99th percentile response time as well
+	- averaging over a few minutes smooths out irrelevant fluctuations from one second to the next
+	- probabilistic algorithms are used: require less memory in the stream processor than exact algorithms
+- maintaining materialized views:
+	- stream of changes to a database can be used to keep derived data systems like caches, search indices, data warehouses up to date
+	- these are specific examples of maintaining materialized views: deriving alternative view onto a dataset to query it efficiently and update the view when the underlying data changes
+	- in event sourcing, application state maintained by applying log of events
+		- application state is a materialized view
+	- materialized view requires all events that ever happened
+		- not sufficient to consider events in a time window
+- search on streams:
+	- CEP: allows for pattern search that when multiple events match, emits a complex event describing the events
+	- need to search for individual events based on complex criteria like a full-text search query
+	- media monitoring services: subscribe to feeds of news articles and broadcasts
+		- formulate a search query in advance, keep matching stream of news items against this query
+	- conventional search engine: index the documents, run queries over index
+	- streams: index the queries, run queries over the events as they come in
+		- indexing the queries: narrows the set of queries that match
+- message passing and RPC
+	- actor model: messages get passed around to nodes/actors, each node processes messages sequentially
+	- not really stream processors:
+		- actor frameworks: manage concurrency and distributed execution
+		- stream processing: data management mechanism
+		- communication b/w actors: ephemeral and one-to-one
+			- event logs: durable and multi-subscriber
+		- actors: communicate in arbitrary ways (request-response patterns), stream processors has less direction (more acyclic)
+	- Some overlap : RPC-like systems and stream processing
+		- Apache Storm: distributed RPC (user queries get farmed out to a set of nodes, process event streams)
+			- results can be aggregated and sent back to the user
+			- user asks question, various stream processors answer while still processing events (the question itself becomes an event), partial results are amalgamated
+- reasoning about time
+	- last five minutes has a tricky meaning
+	- batch process:
+		- processing goes through large amount of historical events
+		- breakdown by time happens, batch process needs to look at the timestamp embedded in each event
+		- no need to look at the system clock (since the time the events happened don't have anything to do with the process running)
+		- may read a year worth of events in a few minutes
+			- timeline of interest is the year of history not the minutes of processing
+			- running the timestamp in the events allow for processing to be deterministic (can rerun the process on the same input and get the same result)
+	- many stream processing frameworks use local system clock on the processing machine to determine windowing
+		- simple and not bad if the delay between event creation/event processing is negligibly short
+		- breaks down if theres significant processing lag
+	- when can processing get delayed?
+		- network fault
+		- performance issue leading to contention in the message broker/processor
+		- restart the stream consumer
+		- re-processing past events while recover from a fault
+	- message delays lead to unpredictable ordering of messages
+		- user makes one web request (handled by Web Server A) and a second web request (handled by Web Server B)
+			-  A and B emit events describing the request, but B's event reaches the message broker before A's event
+			- stream processors will first see the B event and then the A event
+	- confusing the event time with the processing time leads to bad data
+		- stream processor: measures the rate of requests (# of requests per second)
+		- redeploy the stream processor: shut down for a minute, process the backlog when it comes back up
+		- this appears to be a burst (sudden anomalous request amount coming in)
+- knowing when you're ready:
+	- tricky problem: when you define windows, you never know when all the events have been received for a particular window or there's some events to come
+	- grouping events into one minute windows
+		- counted some events that fall into the 37th minute of the hour
+		- time has moved on, now most of the incoming events are falling between the 38th and 39th minute
+		- impossible to be sure that you've received all events for a window
+			- can time out and declare a window after you've not seen any new events for a while
+	- how to deal with straggler events that arrive after the window has been declared complete?
+		- ignore the straggler events, since they are probably a small percentage of events (track the number of dropped events as a metric, alert if they drop a significant amount of data)
+		- recalculate the value for the window with stragglers included, issue a correction by publishing updated value
+	- in some situations: use a low watermark to indicate that a timestamp is done and to emit 
+		- timestamp generated by clients, cannot be sure whether there are still any pending events anywhere in the system
+- whose clock are you using anyway?
+	- assigning timestamps to events is more difficult when events can be buffered at multiple points in the system
+	- mobile app reports events for usage metrics to a server
+		-  app may be used offline, so buffers events locally on the device, and sends them to a server when connection is next available
+		- events appear as extremely delayed stragglers
+	- timestamp of the events should be the time at which the user interaction happened based on the mobile device's local clock
+		- time at which event was received by the server is more likely to be accurate
+	- so log three timestamps:
+		- time at which event occurred based on device clock
+		- time at which event was sent to the server, according to the device clock
+		- time at which event was received by the server, according to the server clock
+		- allows you to estimate the offset between device clock and server clock
+			- assuming network delay is negligible compared to the required timestamp accuracy
+- types of window:
+	- how should windows over time periods be defined?
+		- use this to define event counting/average value counting
+	- tumbling window:
+		- fixed length, every event has one window
+		- one minute tumbling window: all the events between 10:03:00 and 10:03:59 all fall in one window
+		- events between 10:04:00 and 10:04:59 to the next
+	- hopping window:
+		- fixed length allowing windows to overlap to provide smoothing
+		- five minute window with a hop size of one minute would contain the events between 10:03:00 and 10:07:59, then 10:04:00 and 10:08:59
+		- so you can first calculate 1 minute tumbling windows and then aggregate over several adjacent windows
+	- sliding window:
+		- sliding window contains all the events that occur within some interval of another
+			- five minute sliding window covers events at 10:03:39 to 10:08:12 because they are less than five minutes apart
+		- you keep all events within the last X time frame within
+			- sliding window can be implemented by keeping a buffer of events sorted by time, removing old events when they expire from the window
+	- session window:
+		- no fixed duration, defined by the grouping together of all events for the same user that happen closely together in time, and then the window ends when the user has been inactive for some time frame
+- stream joins:
+	- since stream processing generalizes data pipelines to incremental processing of unbounded datasets, can do the same joins on streams
+	- fact that new events appear anytime on a stream makes joins on a stream harder
+		- three types of joins: stream-stream, stream-table, table-table
+	- stream-stream join:
+		- search feature on website, working on improving ranking of search results
+			- every time someone types a search query, log an event containing the query and the results returned
+			- every time someone clicks on of the search results, log another event recording the click
+			- for the click-through rate of each search result (rate at which people click something after seeing it), bring together events for search action and click action 
+				- these are connected with the same session id
+		- click may never come if the user abandons search, but it could also come super late (highly variable, what if the user forgot the browser tab)
+			- can choose a suitable window for the join (join a click with a search if the occur at most one hour apart)
+		- for this join, stream processor maintains state
+			- events that occurred in the last hour, indexed by session id
+			- whenever search event/index happens, added to the appropriate index, also checks the other index to see if another event with the same session id has already arrived
+				- two dictionaries of searches/clicks, just check the other
+- stream-table join:
+	- user activity events and a database of user profiles
+		- naturally to think of the user activity events as a stream
+		- perform the same join on continuous basis in a stream processor
+			- input: stream of activity and database of user profiles
+	- perform this join, stream process look up an activity event at a time, find the user's event ID, and then integrate that into the activity event
+		- likely to be slow, and could overload the DB
+	- do a local load of the database into the stream processor, so it can be queried locally without network round-trip
+		- similar to hash joins; local copy of the database could be a in-memory hash table if small enough
+	- difference to batch jobs: batch jobs use a point-in-time snapshot of the database as input
+		- stream processor is long-running, so the contents of the database are likely to change over time
+		- can be solved through CDC: stream processor subscribes to changelog of profiles database and stream of activity events
+		- profile created/modified, the stream processor will update its own copy
+- table-table join (materialized view maintenance):
+	- twitter timeline: user views their home timeline, expensive to iterate over following and merge tweets
+	- instead:
+		- timeline cache: per-user inbox to which tweets are written as they are sent
+		- reading the timeline is a single lookup
+	- having that requires the following event processing:
+		- user u sends a new tweet, added to the timeline of every user following u
+		- user deletes a tweet, removed from all the users' timelines
+		- u1 follows u2, u2's tweets are added to u1
+		- u1 unfollows u2, tweets by u2 are removed from u1s timeline
+	- implement this cache maintenance in a stream processor: need streams of events for tweets (sending/deleting) and for follow relationships (following/unfollowing)
+		- stream: maintains database containing set of followers for each user
+		- so for every single event that comes in for tweet sends/deletes, the appropriate followers are looked up in the DB, and their feeds are updated
+		- when following/unfollowing is done, then update the database
+- time-dependence of joins:
+	- joins above (stream-stream, stream-table, table-table) all require stream processor to maintain some state (search/click events, user profiles, follower list)
+	- order of events that maintain state is important
+		- partitioned log: ordering of events in a single partition is guaranteed
+		- no ordering guarantee across different streams/partitions
+	- so if events on different streams happens around similar time, what ordered are they processed
+		- user updates profile: which activity events are joined with old profile and which ones are joined with new profile?
+			- if state changes over time, join with some state, at what point do you use for join
+	- if events across streams is undetermined, join is non-deterministic so you can't run the same job on the same input and get the same result
+		- events on input streams can be interleaved
+	- not enough when recovering from faults
+- fault tolerance:
+	- batch process frameworks: tolerate faults super easily
+		- just restart the job on a separate machine and then output of the failed task is discarded
+		- works because input files are immutable, each task writes output to separate file on the HDFS, output is only visible when task completes successfully
+	- batch approach to fault tolerance: ensures that the output of the batch job is the same as if nothing had gone wrong
+		- appears as if every input record was processed exactly once (no records are skipped, none are processed twice)
+		- restarting tasks means it could have been processed multiple times, but visible effect is as if it was processed once
+			- exactly-one semantics
+	- same issue of fault tolerance arrises in stream processing, but less straightforward
+		- waiting until a task is finished before making output visible isn't an option
+		- because stream is infinite and can never stop processing it
+- micro-batching and checkpointing:
+	- break stream into small blocks, treat each block like a miniature batch process
+	- what is the size? one second
+		- compromise: small batches incur greater scheduling and coordination overhead
+		- larger batches: longer delay before results of the stream processor become visible
+	- microbatching: implicitly provides tumbling window equal to the batch size (windowed by processing time, not event timestamps)
+		- jobs that require larger windows need to carry over state from one microbatch to the next
+		- so we can implicitly create tumbling windows through batch sizes
+			- for larger batch sizes can accumulate internally
+	- can generate rolling checkpoints of state and write to durable storage
+		- stream operator crashes, can restart from most recent checkpoint and discard output generated between last checkpoint and the crash
+		- within the confines of stream processing, microbatching/checkpoint enables exactly-one semantics as the batch processing
+			- but if the output leaves the stream processor (writes to a database, send messages to an external message broker, sending emails), framework isn't able to discard output of failed batches
+			- this is because stream processing creates side-effects
+			- restarting a failed task causes external side effect to happen twice
+	- atomic commit revisited:
+		- ensure that all outputs and side-effects of processing an event take effect iff processing is successful
+			- effects include messages sent to downstream operators/external messaging systems
+			- database writes, changes to operator state, any acknowledgement of input messages
+		- so all of those should happen atomically (all of them happen or nothing happens)
+			- its like two-phase commit or XA (since there are heterogeneous systems)
+		- can avoid those approaches in more restricted environments by writing the transaction commit as a single object to a fault-tolerant datastore
+			- since single object writes can be made atomic fairly easily (through WAL)
+- idempotence:
+	- discard the partial output of failed tasks so that they can be safely retried
+	- distributed transactions are one way, the other way is idempotent
+	- idempotent operation: one you can perform multiple times, same effect as if you performed only once
+		- setting key-value in key-value store
+	- operation is not naturally idempotent, can be made idempotent with extra metadata
+		- consuming messages from Kafka, every message has a persistent monotonically increasing offset
+		- writing a value to an external database, can include offset of the message
+			- then can tell if update already has happened or avoid performing same update again
+	- relying on idempotency has several assumptions implied:
+		- restarting failed task replays messages in the same order
+		- process must be deterministic
+		- no other node can concurrently update the same value
+	- when failing from one processing node to another, fencing may be required to prevent interference from a node that is dead but actually alive
+- rebuilding state after a failure:
+	- state of windowed aggregations (counters, averages, histograms) and any tables/indices must ensure state is recoverable
+	- don't keep state in remote datastore and replicate it because querying a remote database for every single individual message is slow
+		- keep state local to the stream processor, replicate periodically
+		- when the stream processor is recovering from failure, new task can read replicated state and resume processing without data loss
+	- Flink periodically snapshots operator state and writes to durable storage such as HDFS
+	- Samza and Kafka Streams replicate state changes by sending them to a dedicated Kafka topic with log compaction similar to change data capture
+	- Not even necessary to replicate state because it can be rebuilt from input streams
+		- state consists of aggregations over a fairly short window, fast enough to replay input events corresponding to that window
+		- state is local replica of database, maintained by CDC, database can also be rebuilt from a log-compacted change stream
